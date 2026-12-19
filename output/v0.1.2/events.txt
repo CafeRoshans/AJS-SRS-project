@@ -1,0 +1,10 @@
+thrower catcher t_release T_flight T_plan |dv_release| max_dev_parabola catch_dx
+A->B 0.000 0.344 0.300 0.093 17.2mm 100.5mm
+B->A 0.950 0.733 0.700 0.036 23.7mm 102.3mm
+A->B 2.301 0.344 0.300 0.056 15.6mm 91.0mm
+B->A 3.251 0.733 0.700 0.024 27.9mm 100.9mm
+A->B 4.604 0.222 0.300 0.235 33.1mm 93.5mm
+B->A 5.550 0.733 0.700 0.044 23.1mm 104.3mm
+A->B 6.900 0.344 0.300 0.095 56.5mm 66.5mm
+B->A 7.850 0.734 0.700 0.025 28.5mm 103.7mm
+ball z min/max: 0.312 1.433; max joint error deg: 3.194
