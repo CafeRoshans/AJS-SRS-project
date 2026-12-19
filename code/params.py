@@ -1,0 +1,50 @@
+"""Параметры проекта «Адаптивная система жонглирования», этап 1 (два двухзвенника, один мяч, плоскость x-z)."""
+from dataclasses import dataclass, field
+import numpy as np
+
+G = 9.81
+
+@dataclass
+class Params:
+    # геометрия
+    D: float = 1.7            # расстояние между основаниями манипуляторов, м
+    z_sh: float = 0.06        # высота плеч (оснований), м
+    l1: float = 0.50          # длины звеньев, м
+    l2: float = 0.50
+    elbow_up: bool = False    # конфигурация: локоть ниже линии плечо–схват (даёт почти постоянный наклон чашки при удержании)
+    # мяч
+    r_ball: float = 0.03
+    m_ball: float = 0.05
+    # точки броска/ловли (центр мяча), заданные относительно основания «своего» манипулятора
+    x_hand: float = 0.65      # на сколько точка броска/ловли смещена от основания в сторону партнёра, м
+    z_throw: float = 0.50     # высота центра мяча при броске, м
+    z_catch: float = 0.55     # высота центра мяча при ловле, м
+    # времена
+    T_ab: float = 0.50        # время полёта A→B, с
+    T_ba: float = 0.55        # время полёта B→A, с
+    T_hold: float = 0.30      # время удержания мяча в чашке между ловлей и броском, с
+    T_ret1: float = 0.30      # время торможения руки после броска до «готовой» точки
+    T_ret2: float = 0.30      # время подхода из «готовой» точки к ловле
+    dz_ready: float = 0.20    # «готовая» точка выше точки ловли на, м
+    dz_wind: float = 0.20     # старт разгона перед первым броском: ниже точки броска на, м
+    # чашка (захват)
+    cup_d: float = 0.032      # расстояние от центра мяча до опорной точки руки вдоль нормали чашки, м
+    # моделирование
+    dt: float = 5e-4
+    n_cycles: int = 4
+    t_replan: float = 0.08   # за сколько секунд до ловли пересчитывается траектория ловящей руки по наблюдаемому мячу
+    replan: bool = True
+
+    # --- производные точки (центры мяча), x вдоль линии A→B
+    @property
+    def xA_base(self): return 0.0
+    @property
+    def xB_base(self): return self.D
+    @property
+    def tA(self): return np.array([self.xA_base + self.x_hand, self.z_throw])
+    @property
+    def cA(self): return np.array([self.xA_base + self.x_hand, self.z_catch])
+    @property
+    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw])
+    @property
+    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch])
