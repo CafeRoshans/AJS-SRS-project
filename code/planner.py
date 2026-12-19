@@ -64,6 +64,36 @@ class Path:
         return P, V, A
 
 
+# ------------------------------------------------------------------ уточнение фазы удержания
+def _is_free(k):
+    return abs(k[3][0]) < 1e-9 and abs(k[3][1] + G) < 1e-9 and np.linalg.norm(k[2]) > 1e-9
+
+
+def refine_holds(knots, margin=0.25):
+    """Между узлом ловли и узлом броска (оба: a=(0,-g)) вставляет промежуточный узел, подобранный так, чтобы вертикальное
+    ускорение схвата не опускалось ниже -g (сила на мяч f_z=a_z+g остаётся ≥ 0, мяч не отрывается от чашки)."""
+    from scipy.optimize import minimize
+    out = [knots[0]]
+    for k0, k1 in zip(knots[:-1], knots[1:]):
+        if _is_free(k0) and _is_free(k1) and k1[0] - k0[0] > 0.05:
+            T = k1[0] - k0[0]; tm = 0.5 * (k0[0] + k1[0])
+            c = quintic(k0[0], k1[0], k0[1:], k1[1:]); p0, v0, a0 = [u[0] for u in eval_poly(c, np.array([T / 2]))]
+            ts = np.linspace(0, T, 60); sh = np.sin(np.pi * ts / T) ** 2
+
+            def build(x):
+                m = (tm, np.array([p0[0], x[0]]), np.array([v0[0], x[1]]), np.array([a0[0], x[2]]))
+                return [k0, m, k1]
+
+            def cost(x):
+                kn = build(x); Pth = Path(kn); _, _, A = Pth(k0[0] + ts)
+                viol = np.maximum(0, margin * G * sh - (A[:, 1] + G))
+                return 1e3 * np.sum(viol**2) + 1e-3 * np.mean(A[:, 1]**2) + 1e-3 * np.sum(np.abs(np.diff(A[:, 1])))
+            r = minimize(cost, [p0[1], v0[1], a0[1]], method="Nelder-Mead", options=dict(xatol=1e-4, fatol=1e-6, maxiter=1500))
+            out.append(build(r.x)[1])
+        out.append(k1)
+    return out
+
+
 # ------------------------------------------------------------------ расписание цикла
 def build_schedule(P: Params):
     """Возвращает словарь с траекториями схвата (опорной точки чашки) рук A и B, моментами событий и параболами.
@@ -75,26 +105,30 @@ def build_schedule(P: Params):
     par_ab, par_ba = two_parabolas(P)
     g = np.array([0.0, -G]); zero = np.zeros(2); off = np.array([0.0, -P.cup_d])   # центр мяча -> опорная точка чашки
     tA, cA, tB, cB = P.tA + off, P.cA + off, P.tB + off, P.cB + off
-    rdy = np.array([0.0, P.dz_ready])
+    def ready(par):
+        if not P.ready_along_path: return np.array([0.0, P.dz_ready])   # точка ожидания: на продолжении назад по траектории мяча (за T_ret2 до ловли), чуть ниже неё
+        tr = P.T_ret2
+        return -par.v1 * tr + np.array([0.0, -0.5 * G * tr**2 - P.dz_below])
+    rdyA, rdyB = ready(par_ba), ready(par_ab)
     Tcyc = P.T_ab + P.T_ba + 2 * P.T_hold
     # события: A бросает в t = k*Tcyc; B ловит в k*Tcyc + T_ab; B бросает +T_hold; A ловит +T_ba; A бросает +T_hold
     A_knots, B_knots = [], []
     # ---- рука A: фаза удержания перед первым броском (мяч уже в чашке)
     tw = P.T_hold
     A_knots += [(-tw, cA, par_ba.v1, g), (0.0, tA, par_ab.v0, g)]   # старт: «уже пойманный» мяч, как в установившемся режиме
-    B_knots += [(0.0, cB + rdy, zero, zero)]
+    B_knots += [(0.0, cB + rdyB, zero, zero)]
     for k in range(P.n_cycles):
         t0 = k * Tcyc
         tcB = t0 + P.T_ab; ttB = tcB + P.T_hold; tcA = ttB + P.T_ba; ttA2 = tcA + P.T_hold
         # B: подход к ловле → удержание → бросок → торможение → готовая точка
-        B_knots += [(tcB - P.T_ret2, cB + rdy, zero, zero), (tcB, cB, par_ab.v1, g), (ttB, tB, par_ba.v0, g),
-                    (ttB + P.T_ret1, tB + rdy * 0 + np.array([0.0, 0.5 * P.dz_ready]) , zero, zero)]
+        B_knots += [(tcB - P.T_ret2, cB + rdyB, zero, zero), (tcB, cB, par_ab.v1, g), (ttB, tB, par_ba.v0, g),
+                    (ttB + P.T_ret1, tB + np.array([-P.dx_after, P.dz_after]), zero, zero)]
         # A: после броска → торможение → ожидание → подход → ловля → удержание → бросок
-        A_knots += [(t0 + P.T_ret1, tA + np.array([0.0, 0.5 * P.dz_ready]), zero, zero),
-                    (tcA - P.T_ret2, cA + rdy, zero, zero), (tcA, cA, par_ba.v1, g), (ttA2, tA, par_ab.v0, g)]
+        A_knots += [(t0 + P.T_ret1, tA + np.array([P.dx_after, P.dz_after]), zero, zero),
+                    (tcA - P.T_ret2, cA + rdyA, zero, zero), (tcA, cA, par_ba.v1, g), (ttA2, tA, par_ab.v0, g)]
         if k < P.n_cycles - 1:
-            B_knots += [(tcB + Tcyc - P.T_ret2, cB + rdy, zero, zero)]
-    A_knots += [(A_knots[-1][0] + P.T_ret1, tA + np.array([0.0, 0.5 * P.dz_ready]), zero, zero)]   # торможение после последнего броска
+            B_knots += [(tcB + Tcyc - P.T_ret2, cB + rdyB, zero, zero)]
+    A_knots += [(A_knots[-1][0] + P.T_ret1, tA + np.array([P.dx_after, P.dz_after]), zero, zero)]   # торможение после последнего броска
     # удаляем возможные узлы с неупорядоченным временем и дублями
     def clean(kn):
         out = [kn[0]]
@@ -102,6 +136,7 @@ def build_schedule(P: Params):
             if k[0] > out[-1][0] + 1e-9: out.append(k)
         return out
     A_knots, B_knots = clean(A_knots), clean(B_knots)
+    if P.refine_hold: A_knots, B_knots = refine_holds(A_knots), refine_holds(B_knots)
     return dict(A=Path(A_knots), B=Path(B_knots), par_ab=par_ab, par_ba=par_ba, Tcyc=Tcyc,
                 t_end=max(A_knots[-1][0], B_knots[-1][0]) + 0.1, A_knots=A_knots, B_knots=B_knots)
 

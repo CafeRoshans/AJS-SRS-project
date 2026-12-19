@@ -19,7 +19,7 @@ if "--view" in sys.argv:
     from juggle import build_model, joint_traj, Controller, init_state
     from simulate import choose_alpha
     S = build_schedule(P); tabs = {n: joint_traj(P, S, n) for n in "AB"}
-    m, d = build_model(P, choose_alpha(P, S, tabs)); c = Controller(m, tabs)
+    m, d = build_model(P, choose_alpha(P, S, tabs)); c = Controller(m, tabs, wrist=P.wrist)
     init_state(m, d, c, P, -P.T_hold, v_ball=S["par_ba"].v1)
     with mujoco.viewer.launch_passive(m, d) as v:
         v.cam.azimuth, v.cam.elevation, v.cam.distance, v.cam.lookat[:] = 90, 0, 3.2, (P.D / 2, 0, 0.5)
@@ -53,7 +53,8 @@ for a in ax: a.grid(alpha=.3)
 fig.tight_layout(); fig.savefig(f"{OUT}/contact_forces.png", dpi=150); plt.close(fig)
 # --- анимация
 bases = {"A": (P.xA_base, P.z_sh), "B": (P.xB_base, P.z_sh)}
-qcols = {"A": R["q"][:, 0:2], "B": R["q"][:, 2:4]}
+nj = 3 if P.wrist else 2
+qcols = {"A": R["q"][:, 0:nj], "B": R["q"][:, nj:2 * nj]}
 fig, ax = plt.subplots(figsize=(8, 4)); ax.set(xlim=(-0.4, P.D + 0.4), ylim=(-0.2, 1.1), aspect="equal"); ax.grid(alpha=.3)
 for p in (pa, pb):
     tt = np.linspace(0, p.T, 100); xy = p.pos(tt); ax.plot(xy[:, 0], xy[:, 1], ":", color="gray")

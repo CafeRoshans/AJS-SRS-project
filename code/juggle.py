@@ -19,6 +19,19 @@ def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
     t = np.arange(-P.T_hold if t_from is None else t_from, S["t_end"] + 0.05, dt_tab)
     p, _, _ = (S[name] if path is None else path)(t)
     q = np.unwrap(ik(p, P.l1, P.l2, base, P.elbow_up), axis=0)
+    if P.wrist:      # запястье: нормаль чашки вдоль требуемой силы на мяч f = a_hand + g (с лёгкой регуляризацией)
+        _, _, a = (S[name] if path is None else path)(t)
+        phi = np.arctan2(a[:, 1] + G + P.wrist_eps * G, a[:, 0])
+        phi = np.clip(phi, np.pi / 2 - P.wrist_max, np.pi / 2 + P.wrist_max)
+        kn = (S[name] if path is None else path).knots; mask = np.zeros(len(t), bool)
+        isg = [abs(k[3][0]) < 1e-9 and abs(k[3][1] + G) < 1e-9 and np.linalg.norm(k[2]) > 1e-9 for k in kn]
+        for i in range(len(kn) - 1):
+            if isg[i] and isg[i + 1]: mask |= (t >= kn[i][0]) & (t <= kn[i + 1][0])      # мяч в чашке: от ловли до броска
+        phi = np.where(mask, phi, np.pi / 2)
+        w = max(1, int(P.wrist_smooth / dt_tab)); ker = np.ones(w) / w
+        phi = np.convolve(np.pad(phi, (w, w), mode="edge"), ker, mode="same")[w:-w]
+        q3 = phi - np.pi / 2 - (q[:, 0] + q[:, 1]); q3 = q3 - 2 * np.pi * np.round(q3[0] / (2 * np.pi))
+        q = np.column_stack([q, np.unwrap(q3)])
     qd = np.gradient(q, dt_tab, axis=0); qdd = np.gradient(qd, dt_tab, axis=0)
     return dict(t=t, q=q, qd=qd, qdd=qdd, p=p, base=base)
 
@@ -38,7 +51,8 @@ def build_model(P: Params, alpha):
         b2.add_joint(name=f"q2{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.02)
         b2.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, P.l2, 0, 0], size=[0.017, 0, 0], mass=0.5,
                     rgba=[0.3, 0.45, 0.8, 1] if nm == "A" else [0.85, 0.5, 0.2, 1], contype=0, conaffinity=0)
-        cup = b2.add_body(name=f"cup{nm}", pos=[P.l2, 0, 0], quat=_quat(alpha[nm]))
+        cup = b2.add_body(name=f"cup{nm}", pos=[P.l2, 0, 0], quat=_quat(0.0 if P.wrist else alpha[nm]))
+        if P.wrist: cup.add_joint(name=f"q3{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.002)
         cup.add_site(name=f"hand{nm}", pos=[0, 0, 0], size=[0.006, 0, 0], rgba=[1, 0, 0, 1])
         kw = dict(friction=[0.8, 0.002, 0.0001], solref=[0.006, 1], rgba=[0.55, 0.55, 0.55, 1])
         cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0, 0, -0.005], size=[CUP_HALF, 0.04, 0.005], mass=0.08, **kw)
@@ -46,9 +60,10 @@ def build_model(P: Params, alpha):
             c = np.array([sgn * (CUP_HALF + WALL_LEN * np.cos(WALL_ANG)), 0, WALL_LEN * np.sin(WALL_ANG)])
             cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=list(c), quat=_quat(sgn * WALL_ANG),
                          size=[WALL_LEN, 0.04, 0.003], mass=0.03, **kw)
-        for j in (f"q1{nm}", f"q2{nm}"):
-            spec.add_actuator(name=f"m_{j}", target=j, trntype=mujoco.mjtTrn.mjTRN_JOINT, gear=[1, 0, 0, 0, 0, 0],
-                              ctrlrange=[-120, 120], ctrllimited=True)
+        for jn in ([f"q1{nm}", f"q2{nm}"] + ([f"q3{nm}"] if P.wrist else [])):
+            lim = 25 if jn.startswith("q3") else 120
+            spec.add_actuator(name=f"m_{jn}", target=jn, trntype=mujoco.mjtTrn.mjTRN_JOINT, gear=[1, 0, 0, 0, 0, 0],
+                              ctrlrange=[-lim, lim], ctrllimited=True)
     ball = spec.worldbody.add_body(name="ball", pos=[0, 0, 0])
     ball.add_joint(name="bx", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[1, 0, 0])
     ball.add_joint(name="bz", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[0, 0, 1])
@@ -61,16 +76,17 @@ def build_model(P: Params, alpha):
 
 class Controller:
     """Управление по расчётному моменту: τ = M (q̈_d + Kd ė + Kp e) + h(q, q̇)."""
-    def __init__(self, model, tabs, kp=2500.0, kd=100.0):
+    def __init__(self, model, tabs, kp=2500.0, kd=100.0, wrist=False):
         self.m, self.tabs, self.kp, self.kd = model, tabs, kp, kd
-        self.names = ["q1A", "q2A", "q1B", "q2B"]
+        self.names = ["q1A", "q2A", "q3A", "q1B", "q2B", "q3B"] if wrist else ["q1A", "q2A", "q1B", "q2B"]
+        n = 3 if wrist else 2; self.n = n
         self.jid = [model.joint(n).id for n in self.names]
         self.qadr = np.array([model.jnt_qposadr[j] for j in self.jid]); self.dadr = np.array([model.jnt_dofadr[j] for j in self.jid])
-        self.arm = {"A": [0, 1], "B": [2, 3]}
+        self.arm = {"A": list(range(n)), "B": list(range(n, 2 * n))}
         self.M = np.zeros((model.nv, model.nv))
 
     def desired(self, t):
-        qd = np.zeros(4); vd = np.zeros(4); ad = np.zeros(4)
+        nq = 2 * self.n; qd = np.zeros(nq); vd = np.zeros(nq); ad = np.zeros(nq)
         for nm, idx in self.arm.items():
             tb = self.tabs[nm]; k = np.clip(np.searchsorted(tb["t"], t) - 1, 0, len(tb["t"]) - 2)
             f = np.clip((t - tb["t"][k]) / (tb["t"][k + 1] - tb["t"][k]), 0, 1)

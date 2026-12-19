@@ -1,7 +1,7 @@
 """Запуск жонглирования в MuJoCo: симуляция, события (бросок/ловля), сравнение с параболами. Результат — словарь."""
 import numpy as np, mujoco
 from params import Params, G
-from planner import build_schedule, Path
+from planner import build_schedule, Path, refine_holds
 from parabola import Parabola
 from juggle import build_model, joint_traj, Controller, init_state
 
@@ -37,12 +37,15 @@ def replan_catch(P, S, ctrl, model, data, name, tc_plan, t, adr):
     if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0: return dict(name=name, t=t, skipped=True)
     tau = (vz + np.sqrt(vz**2 - 2 * G * (zc - z))) / G          # мяч на нисходящей ветви
     xc, tc = x + vx * tau, t + tau
+    if abs(xc - (P.cA if name == 'A' else P.cB)[0]) > 0.12 or abs(tc - tc_plan) > 0.12: return dict(name=name, t=t, skipped=True)
     g = np.array([0.0, -G]); off = np.array([0.0, -P.cup_d])
     kn = S[name + "_knots"]; path = S[name]
     p, v, a = [u[0] for u in path(np.array([t]))]
     nxt = [k for k in kn if k[0] > tc_plan + 1e-9][0]            # бросок после ловли оставляем по плану
     new = [k for k in kn if k[0] < t - 1e-9] + [(t, p, v, a), (tc, np.array([xc, zc]) + off, np.array([vx, vz - G * tau]), g)]
-    new += [k for k in kn if k[0] >= nxt[0] - 1e-9]
+    thr = [k for k in kn if k[0] > tc_plan + 1e-9 and abs(k[3][1] + G) < 1e-9 and np.linalg.norm(k[2]) > 1e-9][0]   # узел броска
+    new += [k for k in kn if k[0] >= thr[0] - 1e-9]
+    if P.refine_hold: new = refine_holds(new)
     newpath = Path(new); S[name] = newpath; S[name + "_knots"] = new
     ctrl.tabs[name] = joint_traj(P, S, name, path=newpath, t_from=t - 1e-3)
     return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, x_plan=(P.cA if name == "A" else P.cB)[0])
@@ -53,7 +56,7 @@ def simulate(P: Params, view=None, log_dt=1e-3):
     tabs = {n: joint_traj(P, S, n) for n in "AB"}
     alpha = choose_alpha(P, S, tabs)
     model, data = build_model(P, alpha)
-    ctrl = Controller(model, tabs)
+    ctrl = Controller(model, tabs, wrist=P.wrist)
     t0 = -P.T_hold
     init_state(model, data, ctrl, P, t0, v_ball=S["par_ba"].v1)
     bx, bz = model.joint("bx").id, model.joint("bz").id
