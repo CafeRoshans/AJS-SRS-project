@@ -38,4 +38,4 @@ def plot(folder):
 
 
 if __name__ == "__main__":
-    plot(Path(__file__).resolve().parents[1]/"output"/"stage2")
+    plot(Path(__file__).resolve().parents[1]/"output"/"stage2_v2"/"sweep")

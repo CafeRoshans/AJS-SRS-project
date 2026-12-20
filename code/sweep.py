@@ -15,7 +15,7 @@ def main():
     parser.add_argument("--flight", type=float)
     parser.add_argument("--cycles", type=int, default=4)
     parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1]/"output"/"stage2")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1]/"output"/"stage2_v2"/"sweep")
     a = parser.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     cases = list(product(a.dx, a.dy, a.radius, a.mass, [a.cycles], [a.flight]))

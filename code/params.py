@@ -47,7 +47,31 @@ class Params:
     dx: float = 0.0  # смещение B вправо, м
     dy: float = 0.0  # смещение B вверх, м (ось z в MuJoCo)
 
+    motion_x: float = 0.0
+    motion_y: float = 0.0
+    period: float = 3.0
+    delay: float = 0.0
+    noise: float = 0.0
+    velocity_noise: float = 0.0
+    seed: int = 42
+
+    @property
+    def moving(self):
+        return bool(self.motion_x or self.motion_y)
+
+    def offset(self, t):
+        """Заданное движение B от стартового положения и скорость в плоскости XZ."""
+        w = 2*np.pi/self.period
+        phase = w*(np.asarray(t)+self.T_hold)
+        amplitude = np.array([self.motion_x, self.motion_y])
+        return (np.sin(phase)[..., None]*amplitude,
+                w*np.cos(phase)[..., None]*amplitude)
+
     def __post_init__(self):
+        if (not np.isfinite([self.motion_x, self.motion_y, self.period, self.delay,
+                             self.noise, self.velocity_noise]).all()
+                or self.period <= 0 or min(self.delay, self.noise, self.velocity_noise, self.seed) < 0):
+            raise ValueError("Проверьте период, задержку, шум и seed")
         if self.cup_d is None:
             self.cup_d = self.r_ball + 0.002
         if not np.isfinite([self.dx, self.dy, self.r_ball, self.m_ball]).all():
