@@ -33,11 +33,11 @@ def replan_catch(P, S, ctrl, model, data, name, tc_plan, t, adr):
     """Обратная связь: по наблюдаемому состоянию мяча предсказываем точку/время/скорость ловли и перепланируем руку."""
     ax_, az_, vx_, vz_ = adr
     x, z, vx, vz = data.qpos[ax_], data.qpos[az_], data.qvel[vx_], data.qvel[vz_]
-    zc = P.z_catch
+    zc = (P.cA if name == "A" else P.cB)[1]
     if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0: return dict(name=name, t=t, skipped=True)
     tau = (vz + np.sqrt(vz**2 - 2 * G * (zc - z))) / G          # мяч на нисходящей ветви
     xc, tc = x + vx * tau, t + tau
-    if abs(xc - (P.cA if name == 'A' else P.cB)[0]) > 0.12 or abs(tc - tc_plan) > 0.12: return dict(name=name, t=t, skipped=True)
+    if tau <= 0 or abs(xc - (P.cA if name == 'A' else P.cB)[0]) > 0.12 or abs(tc - tc_plan) > 0.12: return dict(name=name, t=t, skipped=True)
     g = np.array([0.0, -G]); off = np.array([0.0, -P.cup_d])
     kn = S[name + "_knots"]; path = S[name]
     p, v, a = [u[0] for u in path(np.array([t]))]
@@ -51,7 +51,7 @@ def replan_catch(P, S, ctrl, model, data, name, tc_plan, t, adr):
     return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, x_plan=(P.cA if name == "A" else P.cB)[0])
 
 
-def simulate(P: Params, view=None, log_dt=1e-3):
+def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
     S = build_schedule(P)
     tabs = {n: joint_traj(P, S, n) for n in "AB"}
     alpha = choose_alpha(P, S, tabs)
@@ -59,6 +59,18 @@ def simulate(P: Params, view=None, log_dt=1e-3):
     ctrl = Controller(model, tabs, wrist=P.wrist)
     t0 = -P.T_hold
     init_state(model, data, ctrl, P, t0, v_ball=S["par_ba"].v1)
+    if interactive:
+        from mujoco import viewer
+        with viewer.launch_passive(model, data) as window:
+            window.cam.azimuth, window.cam.elevation, window.cam.distance = 90, 0, 3.2
+            window.cam.lookat[:] = (P.xB_base/2, 0, .6)
+            return _integrate(P, S, alpha, model, data, ctrl, t0, window, log_dt)
+    return _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt)
+
+
+def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
+    import time
+    start = time.monotonic()
     bx, bz = model.joint("bx").id, model.joint("bz").id
     ax_, az_ = model.jnt_qposadr[bx], model.jnt_qposadr[bz]
     vx_, vz_ = model.jnt_dofadr[bx], model.jnt_dofadr[bz]
@@ -90,7 +102,10 @@ def simulate(P: Params, view=None, log_dt=1e-3):
             rec["fA"].append(f["A"]); rec["fB"].append(f["B"]); rec["err"].append(e.copy()); rec["tau"].append(tau.copy())
             rec["q"].append(data.qpos[ctrl.qadr].copy())
         if view is not None and step % 20 == 0:
+            if not view.is_running():
+                break
             view.sync()
+            time.sleep(max(0., start + data.time - time.monotonic()))
     R = {k: np.array(v) for k, v in rec.items()}
     R.update(replans=replans, S=S, P=P, alpha=alpha, model=model)
     return R

@@ -15,12 +15,11 @@ def _quat(angle):
 
 def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
     """Таблица желаемых углов/скоростей/ускорений суставов вдоль траектории схвата (IK + дифференцирование)."""
-    base = (P.xA_base, P.z_sh) if name == "A" else (P.xB_base, P.z_sh)
+    base = (P.xA_base, P.z_sh) if name == "A" else (P.xB_base, P.zB_base)
     t = np.arange(-P.T_hold if t_from is None else t_from, S["t_end"] + 0.05, dt_tab)
-    p, _, _ = (S[name] if path is None else path)(t)
+    p, _, a = (S[name] if path is None else path)(t)
     q = np.unwrap(ik(p, P.l1, P.l2, base, P.elbow_up), axis=0)
     if P.wrist:      # запястье: нормаль чашки вдоль требуемой силы на мяч f = a_hand + g (с лёгкой регуляризацией)
-        _, _, a = (S[name] if path is None else path)(t)
         phi = np.arctan2(a[:, 1] + G + P.wrist_eps * G, a[:, 0])
         phi = np.clip(phi, np.pi / 2 - P.wrist_max, np.pi / 2 + P.wrist_max)
         kn = (S[name] if path is None else path).knots; mask = np.zeros(len(t), bool)
@@ -43,7 +42,7 @@ def build_model(P: Params, alpha):
     spec.option.gravity = [0, 0, -G]
     spec.add_material  # noqa
     for nm, xb in (("A", P.xA_base), ("B", P.xB_base)):
-        b1 = spec.worldbody.add_body(name=f"link1{nm}", pos=[xb, 0, P.z_sh])
+        b1 = spec.worldbody.add_body(name=f"link1{nm}", pos=[xb, 0, P.z_sh if nm == "A" else P.zB_base])
         b1.add_joint(name=f"q1{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.02)
         b1.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, P.l1, 0, 0], size=[0.02, 0, 0], mass=0.8,
                     rgba=[0.3, 0.45, 0.8, 1] if nm == "A" else [0.85, 0.5, 0.2, 1], contype=0, conaffinity=0)
@@ -110,7 +109,7 @@ def init_state(model, data, ctrl, P, t0, v_ball=(0.0, 0.0)):
     mujoco.mj_forward(model, data)
     sid = model.site("handA").id
     pos = data.site_xpos[sid]; n = data.site_xmat[sid].reshape(3, 3)[:, 2]
-    c = pos + n * (P.r_ball + 0.002)
+    c = pos + n * P.cup_d
     data.qpos[model.jnt_qposadr[model.joint("bx").id]] = c[0]
     data.qpos[model.jnt_qposadr[model.joint("bz").id]] = c[2]
     data.qvel[model.jnt_dofadr[model.joint("bx").id]] = v_ball[0]; data.qvel[model.jnt_dofadr[model.joint("bz").id]] = v_ball[1]

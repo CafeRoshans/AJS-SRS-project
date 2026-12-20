@@ -1,5 +1,5 @@
-"""Параметры проекта «Адаптивная система жонглирования», этап 1 (два двухзвенника, один мяч, плоскость x-z)."""
-from dataclasses import dataclass, field
+"""Параметры проекта «Адаптивная система жонглирования», этапы 1–2 (два двухзвенника, один мяч, плоскость x-z)."""
+from dataclasses import dataclass
 import numpy as np
 
 G = 9.81
@@ -28,7 +28,7 @@ class Params:
     dz_ready: float = 0.20    # «готовая» точка выше точки ловли на, м
     dz_wind: float = 0.20     # старт разгона перед первым броском: ниже точки броска на, м
     # чашка (захват)
-    cup_d: float = 0.032      # расстояние от центра мяча до опорной точки руки вдоль нормали чашки, м
+    cup_d: float | None = None      # расстояние от центра мяча до опорной точки руки вдоль нормали чашки, м
     # моделирование
     dt: float = 5e-4
     n_cycles: int = 4
@@ -44,16 +44,30 @@ class Params:
     dx_after: float = 0.0    # смещение схвата после броска (по ходу полёта), м
     dz_after: float = -0.10   # смещение схвата после броска вверх (+)/вниз (−), м
 
+    dx: float = 0.0  # смещение B вправо, м
+    dy: float = 0.0  # смещение B вверх, м (ось z в MuJoCo)
+
+    def __post_init__(self):
+        if self.cup_d is None:
+            self.cup_d = self.r_ball + 0.002
+        if not np.isfinite([self.dx, self.dy, self.r_ball, self.m_ball]).all():
+            raise ValueError("Нужны конечные параметры")
+        if min(self.m_ball, self.r_ball, self.n_cycles) <= 0 or self.xB_base <= 2*self.x_hand:
+            raise ValueError("Проверьте массу, радиус, число циклов и расстояние между руками")
+
+    @property
+    def zB_base(self): return self.z_sh + self.dy
+
     # --- производные точки (центры мяча), x вдоль линии A→B
     @property
     def xA_base(self): return 0.0
     @property
-    def xB_base(self): return self.D
+    def xB_base(self): return self.D + self.dx
     @property
     def tA(self): return np.array([self.xA_base + self.x_hand, self.z_throw])
     @property
     def cA(self): return np.array([self.xA_base + self.x_hand, self.z_catch])
     @property
-    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw])
+    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw + self.dy])
     @property
-    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch])
+    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch + self.dy])
