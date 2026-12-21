@@ -3,7 +3,8 @@ import numpy as np, mujoco
 from params import Params, G
 from planner import build_schedule, Path, refine_holds
 from parabola import Parabola
-from juggle import build_model, joint_traj, Controller, init_state
+from collections import deque
+from juggle import base_indices, build_model, joint_traj, Controller, init_state
 
 
 def choose_alpha(P, S, tabs):
@@ -29,19 +30,28 @@ def ball_cup_contacts(model, data):
     return out
 
 
-def replan_catch(P, S, ctrl, model, data, name, tc_plan, t, adr):
+def predict(sample, age, P, rng):
+    """Экстраполяция за время задержки датчика при свободном полёте."""
+    if not (age or P.noise or P.velocity_noise):
+        return sample
+    sigma = [P.noise, P.noise, P.velocity_noise, P.velocity_noise]
+    x, z, vx, vz = sample
+    if P.noise or P.velocity_noise:
+        x, z, vx, vz = np.asarray(sample) + rng.normal(0, sigma)
+    return x+age*vx, z+age*vz-G*age**2/2, vx, vz-G*age
+
+
+def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
     """Обратная связь: по наблюдаемому состоянию мяча предсказываем точку/время/скорость ловли и перепланируем руку."""
-    ax_, az_, vx_, vz_ = adr
-    x, z, vx, vz = data.qpos[ax_], data.qpos[az_], data.qvel[vx_], data.qvel[vz_]
-    zc = P.z_catch
+    x, z, vx, vz = observation
+    zc = (P.cA if name == "A" else P.cB)[1]
     if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0: return dict(name=name, t=t, skipped=True)
     tau = (vz + np.sqrt(vz**2 - 2 * G * (zc - z))) / G          # мяч на нисходящей ветви
     xc, tc = x + vx * tau, t + tau
-    if abs(xc - (P.cA if name == 'A' else P.cB)[0]) > 0.12 or abs(tc - tc_plan) > 0.12: return dict(name=name, t=t, skipped=True)
+    if tau <= 0 or abs(xc - (P.cA if name == 'A' else P.cB)[0]) > 0.12 or abs(tc - tc_plan) > 0.12: return dict(name=name, t=t, skipped=True)
     g = np.array([0.0, -G]); off = np.array([0.0, -P.cup_d])
     kn = S[name + "_knots"]; path = S[name]
     p, v, a = [u[0] for u in path(np.array([t]))]
-    nxt = [k for k in kn if k[0] > tc_plan + 1e-9][0]            # бросок после ловли оставляем по плану
     new = [k for k in kn if k[0] < t - 1e-9] + [(t, p, v, a), (tc, np.array([xc, zc]) + off, np.array([vx, vz - G * tau]), g)]
     thr = [k for k in kn if k[0] > tc_plan + 1e-9 and abs(k[3][1] + G) < 1e-9 and np.linalg.norm(k[2]) > 1e-9][0]   # узел броска
     new += [k for k in kn if k[0] >= thr[0] - 1e-9]
@@ -51,7 +61,7 @@ def replan_catch(P, S, ctrl, model, data, name, tc_plan, t, adr):
     return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, x_plan=(P.cA if name == "A" else P.cB)[0])
 
 
-def simulate(P: Params, view=None, log_dt=1e-3):
+def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
     S = build_schedule(P)
     tabs = {n: joint_traj(P, S, n) for n in "AB"}
     alpha = choose_alpha(P, S, tabs)
@@ -59,6 +69,18 @@ def simulate(P: Params, view=None, log_dt=1e-3):
     ctrl = Controller(model, tabs, wrist=P.wrist)
     t0 = -P.T_hold
     init_state(model, data, ctrl, P, t0, v_ball=S["par_ba"].v1)
+    if interactive:
+        from mujoco import viewer
+        with viewer.launch_passive(model, data) as window:
+            window.cam.azimuth, window.cam.elevation, window.cam.distance = 90, 0, 3.2
+            window.cam.lookat[:] = (P.xB_base/2, 0, .6)
+            return _integrate(P, S, alpha, model, data, ctrl, t0, window, log_dt)
+    return _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt)
+
+
+def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
+    import time
+    start = time.monotonic()
     bx, bz = model.joint("bx").id, model.joint("bz").id
     ax_, az_ = model.jnt_qposadr[bx], model.jnt_qposadr[bz]
     vx_, vz_ = model.jnt_dofadr[bx], model.jnt_dofadr[bz]
@@ -72,16 +94,33 @@ def simulate(P: Params, view=None, log_dt=1e-3):
         for k in S[n + "_knots"]:
             if np.allclose(k[2], par.v1) and k[3][1] < 0 and k[0] > t0 + 1e-6: todo.append([n, k[0], par, False])
     replans = []
+    steps_late = round(P.delay/P.dt)
+    history = deque(maxlen=steps_late+1)
+    rng = np.random.default_rng(P.seed)
+    if P.moving:
+        pos_idx, vel_idx = base_indices(model)
+        positions, velocities = P.offset(t0 + np.arange(n_steps)*P.dt)
+    rec["baseB"] = []
     for step in range(n_steps):
         t = t0 + data.time
+        if P.moving:
+            data.qpos[pos_idx] = positions[step]
+            data.qvel[vel_idx] = velocities[step]
+        history.append((data.qpos[ax_], data.qpos[az_], data.qvel[vx_], data.qvel[vz_]))
         for item in todo:
             n, tc, par, done = item
             if P.replan and not done and t >= tc - P.t_replan:
-                item[3] = True; replans.append(replan_catch(P, S, ctrl, model, data, n, tc, t, (ax_, az_, vx_, vz_)))
+                item[3] = True
+                if len(history) <= steps_late:
+                    replans.append(dict(name=n, t=t, skipped=True))
+                    continue
+                obs = predict(history[0], steps_late*P.dt, P, rng)
+                replans.append(replan_catch(P, S, ctrl, n, tc, t, obs))
         tau, e = ctrl.torque(data, t)
         data.ctrl[:] = tau
         mujoco.mj_step(model, data)
         if step % n_log == 0:
+            rec["baseB"].append(data.body("link1B").xpos[[0, 2]].copy())
             f = ball_cup_contacts(model, data)
             rec["t"].append(t0 + data.time); rec["ball"].append([data.qpos[ax_], data.qpos[az_]])
             rec["vball"].append([data.qvel[vx_], data.qvel[vz_]])
@@ -90,7 +129,10 @@ def simulate(P: Params, view=None, log_dt=1e-3):
             rec["fA"].append(f["A"]); rec["fB"].append(f["B"]); rec["err"].append(e.copy()); rec["tau"].append(tau.copy())
             rec["q"].append(data.qpos[ctrl.qadr].copy())
         if view is not None and step % 20 == 0:
+            if not view.is_running():
+                break
             view.sync()
+            time.sleep(max(0., start + data.time - time.monotonic()))
     R = {k: np.array(v) for k, v in rec.items()}
     R.update(replans=replans, S=S, P=P, alpha=alpha, model=model)
     return R

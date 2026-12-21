@@ -55,12 +55,12 @@ class Path:
 
     def __call__(self, t):
         t = np.atleast_1d(np.asarray(t, float)); P = np.zeros((len(t), 2)); V = np.zeros_like(P); A = np.zeros_like(P)
-        for k, tk in enumerate(t):
-            if tk <= self.knots[0][0]: P[k] = self.knots[0][1]; continue
-            if tk >= self.knots[-1][0]: P[k] = self.knots[-1][1]; continue
-            for t0, t1, c in self.segs:
-                if t0 <= tk <= t1:
-                    p, v, a = eval_poly(c, np.array([tk - t0])); P[k], V[k], A[k] = p[0], v[0], a[0]; break
+        P[t <= self.knots[0][0]] = self.knots[0][1]
+        P[t >= self.knots[-1][0]] = self.knots[-1][1]
+        for t0, t1, c in self.segs:
+            mask = (t > t0) & (t <= t1) & (t < self.knots[-1][0])
+            if mask.any():
+                P[mask], V[mask], A[mask] = eval_poly(c, t[mask] - t0)
         return P, V, A
 
 
@@ -144,7 +144,7 @@ def build_schedule(P: Params):
 if __name__ == "__main__":
     P = Params(); S = build_schedule(P)
     t = np.arange(-P.T_hold, S["t_end"], 1e-3)
-    for n, base in (("A", (P.xA_base, P.z_sh)), ("B", (P.xB_base, P.z_sh))):
+    for n, base in (("A", (P.xA_base, P.z_sh)), ("B", (P.xB_base, P.zB_base))):
         p, v, a = S[n](t)
         q = np.unwrap(ik(p, P.l1, P.l2, base, P.elbow_up), axis=0)
         psi=np.degrees(q[:,0]+q[:,1]); print('  θ1+θ2 range',psi.min().round(1),psi.max().round(1))

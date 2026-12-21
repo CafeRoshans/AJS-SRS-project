@@ -1,5 +1,5 @@
-"""Параметры проекта «Адаптивная система жонглирования», этап 1 (два двухзвенника, один мяч, плоскость x-z)."""
-from dataclasses import dataclass, field
+"""Параметры проекта «Адаптивная система жонглирования», этапы 1–2 (два двухзвенника, один мяч, плоскость x-z)."""
+from dataclasses import dataclass
 import numpy as np
 
 G = 9.81
@@ -28,7 +28,7 @@ class Params:
     dz_ready: float = 0.20    # «готовая» точка выше точки ловли на, м
     dz_wind: float = 0.20     # старт разгона перед первым броском: ниже точки броска на, м
     # чашка (захват)
-    cup_d: float = 0.032      # расстояние от центра мяча до опорной точки руки вдоль нормали чашки, м
+    cup_d: float | None = None      # расстояние от центра мяча до опорной точки руки вдоль нормали чашки, м
     # моделирование
     dt: float = 5e-4
     n_cycles: int = 4
@@ -44,16 +44,54 @@ class Params:
     dx_after: float = 0.0    # смещение схвата после броска (по ходу полёта), м
     dz_after: float = -0.10   # смещение схвата после броска вверх (+)/вниз (−), м
 
+    dx: float = 0.0  # смещение B вправо, м
+    dy: float = 0.0  # смещение B вверх, м (ось z в MuJoCo)
+
+    motion_x: float = 0.0
+    motion_y: float = 0.0
+    period: float = 3.0
+    delay: float = 0.0
+    noise: float = 0.0
+    velocity_noise: float = 0.0
+    seed: int = 42
+
+    @property
+    def moving(self):
+        return bool(self.motion_x or self.motion_y)
+
+    def offset(self, t):
+        """Заданное движение B от стартового положения и скорость в плоскости XZ."""
+        w = 2*np.pi/self.period
+        phase = w*(np.asarray(t)+self.T_hold)
+        amplitude = np.array([self.motion_x, self.motion_y])
+        return (np.sin(phase)[..., None]*amplitude,
+                w*np.cos(phase)[..., None]*amplitude)
+
+    def __post_init__(self):
+        if (not np.isfinite([self.motion_x, self.motion_y, self.period, self.delay,
+                             self.noise, self.velocity_noise]).all()
+                or self.period <= 0 or min(self.delay, self.noise, self.velocity_noise, self.seed) < 0):
+            raise ValueError("Проверьте период, задержку, шум и seed")
+        if self.cup_d is None:
+            self.cup_d = self.r_ball + 0.002
+        if not np.isfinite([self.dx, self.dy, self.r_ball, self.m_ball]).all():
+            raise ValueError("Нужны конечные параметры")
+        if min(self.m_ball, self.r_ball, self.n_cycles) <= 0 or self.xB_base <= 2*self.x_hand:
+            raise ValueError("Проверьте массу, радиус, число циклов и расстояние между руками")
+
+    @property
+    def zB_base(self): return self.z_sh + self.dy
+
     # --- производные точки (центры мяча), x вдоль линии A→B
     @property
     def xA_base(self): return 0.0
     @property
-    def xB_base(self): return self.D
+    def xB_base(self): return self.D + self.dx
     @property
     def tA(self): return np.array([self.xA_base + self.x_hand, self.z_throw])
     @property
     def cA(self): return np.array([self.xA_base + self.x_hand, self.z_catch])
     @property
-    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw])
+    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw + self.dy])
     @property
-    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch])
+    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch + self.dy])
