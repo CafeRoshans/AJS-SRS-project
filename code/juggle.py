@@ -1,4 +1,4 @@
-"""Модель MuJoCo: два двухзвенных манипулятора с чашками и один мяч (плоскость x-z); управление по расчётному моменту."""
+"""Модель MuJoCo: два двухзвенных манипулятора с чашками и мячи (плоскость x-z); управление по расчётному моменту."""
 import numpy as np, mujoco
 from params import Params, G
 from planner import fk, ik, build_schedule
@@ -37,6 +37,16 @@ def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
     return dict(t=t, q=q, qd=qd, qdd=qdd, p=p, base=base)
 
 
+def _add_ball(spec, P, suffix, color):
+    ball = spec.worldbody.add_body(name="ball"+suffix)
+    ball.add_joint(name="bx"+suffix, type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[1, 0, 0])
+    ball.add_joint(name="bz"+suffix, type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[0, 0, 1])
+    ball.add_joint(name="by"+suffix, type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS)
+    ball.add_geom(name="ballgeom"+suffix, type=mujoco.mjtGeom.mjGEOM_SPHERE,
+                  size=[P.r_ball, 0, 0], mass=P.m_ball, rgba=color,
+                  friction=[0.8, 0.002, 0.0001], solref=[0.006, 1])
+
+
 def build_model(P: Params, alpha):
     """alpha = {'A': ..., 'B': ...} — поворот чашки относительно второго звена, рад (нормаль чашки ≈ вертикаль)."""
     spec = mujoco.MjSpec()
@@ -70,19 +80,19 @@ def build_model(P: Params, alpha):
             lim = 25 if jn.startswith("q3") else 120
             spec.add_actuator(name=f"m_{jn}", target=jn, trntype=mujoco.mjtTrn.mjTRN_JOINT, gear=[1, 0, 0, 0, 0, 0],
                               ctrlrange=[-lim, lim], ctrllimited=True)
-    ball = spec.worldbody.add_body(name="ball", pos=[0, 0, 0])
-    ball.add_joint(name="bx", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[1, 0, 0])
-    ball.add_joint(name="bz", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[0, 0, 1])
-    ball.add_joint(name="by", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS)
-    ball.add_geom(name="ballgeom", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[P.r_ball, 0, 0], mass=P.m_ball,
-                  friction=[0.8, 0.002, 0.0001], solref=[0.006, 1], rgba=[0.9, 0.15, 0.15, 1])
+    _add_ball(spec, P, "", [0.9, 0.15, 0.15, 1])
+    if P.n_balls >= 2:
+        _add_ball(spec, P, "2", [0.05, 0.7, 0.52, 1])
+    if P.n_balls == 3:
+        _add_ball(spec, P, "3", [0.62, 0.3, 0.9, 1])
     model = spec.compile()
     return model, mujoco.MjData(model)
 
 
 class Controller:
     """Управление по расчётному моменту: τ = M (q̈_d + Kd ė + Kp e) + h(q, q̇)."""
-    def __init__(self, model, tabs, kp=2500.0, kd=100.0, wrist=False):
+    def __init__(self, model, tabs, kp=2500.0, kd=100.0, wrist=False, compensate_damping=False):
+        self.compensate_damping = compensate_damping
         self.m, self.tabs, self.kp, self.kd = model, tabs, kp, kd
         self.names = ["q1A", "q2A", "q3A", "q1B", "q2B", "q3B"] if wrist else ["q1A", "q2A", "q1B", "q2B"]
         n = 3 if wrist else 2; self.n = n
@@ -107,21 +117,31 @@ class Controller:
         acc = ad + self.kd * (vd - v) + self.kp * (qd - q)
         Maa = self.M[np.ix_(self.dadr, self.dadr)]
         tau = Maa @ acc + d.qfrc_bias[self.dadr]
+        if self.compensate_damping:
+            # Единственные пассивные моменты в шарнирах рук — вязкое трение.
+            tau -= d.qfrc_passive[self.dadr]
         return tau, qd - q
 
 
-def init_state(model, data, ctrl, P, t0, v_ball=(0.0, 0.0)):
+def init_state(model, data, ctrl, P, t0, v_ball=(0.0, 0.0), v_ball2=None, airborne=None):
     qd, vd, ad = ctrl.desired(t0)
     data.qpos[ctrl.qadr] = qd; data.qvel[ctrl.dadr] = vd
     if P.moving:
         data.qvel[base_indices(model)[1]] = P.offset(t0)[1]
     mujoco.mj_forward(model, data)
-    sid = model.site("handA").id
-    pos = data.site_xpos[sid]; n = data.site_xmat[sid].reshape(3, 3)[:, 2]
-    c = pos + n * P.cup_d
-    data.qpos[model.jnt_qposadr[model.joint("bx").id]] = c[0]
-    data.qpos[model.jnt_qposadr[model.joint("bz").id]] = c[2]
-    data.qvel[model.jnt_dofadr[model.joint("bx").id]] = v_ball[0]; data.qvel[model.jnt_dofadr[model.joint("bz").id]] = v_ball[1]
+    def place(suffix, center, velocity):
+        for axis, pos, vel in zip("xz", center, velocity):
+            joint = data.joint("b"+axis+suffix)
+            joint.qpos[0] = pos
+            joint.qvel[0] = vel
+
+    for hand, suffix, velocity in (("A", "", v_ball), ("B", "2", v_ball2)):
+        if velocity is not None:
+            site = data.site("hand"+hand)
+            center = site.xpos + site.xmat.reshape(3, 3)[:, 2] * P.cup_d
+            place(suffix, center[[0, 2]], velocity)
+    if airborne is not None:
+        place("3", *airborne)
     mujoco.mj_forward(model, data)
 
 

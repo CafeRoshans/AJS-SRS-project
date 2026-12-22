@@ -1,5 +1,6 @@
-"""Жонглирование двумя 2-звенными манипуляторами (этапы 1–2). Запуск:
+"""Жонглирование двумя 2-звенными манипуляторами (этапы 1–3). Запуск:
    python run.py            — расчёт, таблица событий, графики и анимация в ../output
+   python run.py --stage3   — от одного до трёх мячей
    python run.py --view     — дополнительно показать модель в окне MuJoCo (на macOS: mjpython run.py --view)
 """
 import os, sys, argparse
@@ -15,11 +16,44 @@ from stage2 import setup, launch
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--view", action="store_true")
-parser.add_argument("--stage2", action="store_true")
+stages = parser.add_mutually_exclusive_group()
+stages.add_argument("--stage2", action="store_true")
+stages.add_argument("--stage3", action="store_true", help="регулируемые дуги и число мячей")
+parser.add_argument("--balls", type=int, choices=(1, 2, 3), help="этап 3, число мячей (по умолчанию 2)")
+parser.add_argument("--high_flight", "--high-flight", "--high-period", type=float, help="этап 3, время высокой дуги A→B в секундах")
+parser.add_argument("--no_gif", "--no-gif", action="store_true", help="этап 3, пропустить создание GIF")
+parser.add_argument("--switch_interval", "--switch-interval", type=float, help="этап 3, интервал между тактами, с")
 for key in ("dx", "dy", "radius", "mass", "flight", "cycles", "motion_x", "motion_y", "period", "delay", "noise", "velocity_noise", "seed"):
     parser.add_argument("--"+key, type=int if key in ("cycles", "seed") else float)
 args = parser.parse_args()
-options = {k: v for k, v in vars(args).items() if k not in ("view", "stage2") and v is not None}
+options = {k: v for k, v in vars(args).items() if k not in ("view", "stage2", "stage3", "no_gif") and v is not None}
+
+# --- этап 3
+if args.stage3:
+    from pathlib import Path
+    import stage3
+    from plot_stage3 import plot, animate
+
+    try:
+        P = stage3.setup(**options)
+        R = simulate(P, interactive=args.view)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.view:
+        sys.exit()
+    OUT = Path("../output/stage3").resolve()
+    OUT.mkdir(parents=True, exist_ok=True)
+    stats = stage3.report(R, OUT)
+    plot(R, stats, OUT)
+    if not args.no_gif:
+        animate(R, OUT)
+    print("готово:", OUT)
+    sys.exit(0 if stats["complete"] else 1)
+
+if args.no_gif or any(key in options for key in ("balls", "high_flight", "switch_interval")):
+    parser.error("--balls, --high_flight, --switch_interval и --no_gif используются с --stage3")
+
+# --- этапы 1 и 2
 stage2 = args.stage2 or bool(options)
 P = setup(**options) if stage2 else Params()
 OUT = os.path.abspath("../output/stage2_v2/demo" if stage2 else "../output")

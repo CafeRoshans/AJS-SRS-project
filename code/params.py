@@ -1,4 +1,4 @@
-"""Параметры проекта «Адаптивная система жонглирования», этапы 1–2 (два двухзвенника, один мяч, плоскость x-z)."""
+"""Параметры проекта «Адаптивная система жонглирования», этапы 1–3 (плоскость x-z)."""
 from dataclasses import dataclass
 import numpy as np
 
@@ -55,6 +55,31 @@ class Params:
     velocity_noise: float = 0.0
     seed: int = 42
 
+    # этап 3
+    T_switch: float | None = None  # интервал между тактами, с
+    n_balls: int = 1               # количество мячей
+
+    # --- совместимость с предыдущими запусками этапа 3
+    @property
+    def balls(self): return self.n_balls
+
+    @property
+    def switch_interval(self): return self.T_switch
+
+    @property
+    def high_arrival(self): return self.t_catch_ab
+
+    # --- расписание этапа 3
+    @property
+    def t_catch_ab(self):
+        """Время ловли A→B от начала текущего обмена."""
+        return self.T_ab - self.T_switch if self.n_balls == 3 else self.T_ab
+
+    def catch_step(self, tc, hand):
+        """Номер такта ловли с нуля в расписании этапа 3."""
+        offset = self.t_catch_ab if hand == "B" else self.T_ba
+        return round((tc - offset)/self.T_switch)
+
     @property
     def moving(self):
         return bool(self.motion_x or self.motion_y)
@@ -72,6 +97,22 @@ class Params:
                              self.noise, self.velocity_noise]).all()
                 or self.period <= 0 or min(self.delay, self.noise, self.velocity_noise, self.seed) < 0):
             raise ValueError("Проверьте период, задержку, шум и seed")
+        if type(self.n_balls) is not int or self.n_balls not in (1, 2, 3):
+            raise ValueError("Число мячей должно быть 1, 2 или 3")
+        if self.n_balls > 1 and self.T_switch is None:
+            raise ValueError("Для нескольких мячей нужен интервал переключения")
+        if self.T_switch is not None:
+            if not np.isfinite([self.T_switch, self.T_ab, self.T_ba]).all():
+                raise ValueError("Нужны конечные времена бросков")
+            if self.T_ab <= self.T_ba:
+                raise ValueError("Время высокой дуги должно быть больше времени низкой")
+            if self.n_balls == 3 and self.t_catch_ab <= self.T_ret1 + self.T_ret2 + 1e-9:
+                raise ValueError("Для трёх мячей увеличьте --high_flight до значения больше "
+                                 f"{self.T_switch+self.T_ret1+self.T_ret2:g} с")
+            if min(self.T_ab, self.T_ba) <= self.T_ret1 + self.T_ret2:
+                raise ValueError("Руке нужно время для возврата и подхода к ловле")
+            if self.T_switch - max(self.t_catch_ab, self.T_ba) < .3 - 1e-9:
+                raise ValueError("Увеличьте интервал переключения, на удержание нужно хотя бы 0.3 с")
         if self.cup_d is None:
             self.cup_d = self.r_ball + 0.002
         if not np.isfinite([self.dx, self.dy, self.r_ball, self.m_ball]).all():
