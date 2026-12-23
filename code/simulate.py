@@ -16,18 +16,23 @@ def choose_alpha(P, S, tabs):
     return al
 
 
-def ball_cup_contacts(model, data):
-    """Силы и признак контакта мяча с каждой чашкой."""
-    bg = model.geom("ballgeom").id; out = {"A": 0.0, "B": 0.0}
-    cupA = {g for g in range(model.ngeom) if model.body(model.geom_bodyid[g]).name == "cupA"}
+def contact_forces(model, data, balls, cups):
+    """Строка на каждый мяч, столбцы A и B. Фиксируем столкновения мячей отдельно."""
+    forces = np.zeros((len(balls), 2))
+    collision = False
     f6 = np.zeros(6)
-    for i in range(data.ncon):
-        c = data.contact[i]; g1, g2 = c.geom1, c.geom2
-        if bg not in (g1, g2): continue
-        other = g2 if g1 == bg else g1
-        mujoco.mj_contactForce(model, data, i, f6)
-        out["A" if other in cupA else "B"] += abs(f6[0])
-    return out
+    for i, contact in enumerate(data.contact):
+        a, b = contact.geom1, contact.geom2
+        if b in balls:
+            a, b = b, a
+        if a not in balls:
+            continue
+        if b in balls:
+            collision = True
+        elif b in cups:
+            mujoco.mj_contactForce(model, data, i, f6)
+            forces[balls[a], cups[b]] += abs(f6[0])
+    return forces, collision
 
 
 def predict(sample, age, P, rng):
@@ -56,7 +61,7 @@ def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
     thr = [k for k in kn if k[0] > tc_plan + 1e-9 and abs(k[3][1] + G) < 1e-9 and np.linalg.norm(k[2]) > 1e-9][0]   # узел броска
     new += [k for k in kn if k[0] >= thr[0] - 1e-9]
     if P.refine_hold: new = refine_holds(new)
-    newpath = Path(new); S[name] = newpath; S[name + "_knots"] = new
+    newpath = Path(new, shape_hold=P.n_balls == 3); S[name] = newpath; S[name + "_knots"] = new
     ctrl.tabs[name] = joint_traj(P, S, name, path=newpath, t_from=t - 1e-3)
     return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, x_plan=(P.cA if name == "A" else P.cB)[0])
 
@@ -66,14 +71,23 @@ def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
     tabs = {n: joint_traj(P, S, n) for n in "AB"}
     alpha = choose_alpha(P, S, tabs)
     model, data = build_model(P, alpha)
-    ctrl = Controller(model, tabs, wrist=P.wrist)
+    gains = dict(kp=10000., kd=200., compensate_damping=True) if P.T_switch is not None else {}
+    ctrl = Controller(model, tabs, wrist=P.wrist, **gains)
     t0 = -P.T_hold
-    init_state(model, data, ctrl, P, t0, v_ball=S["par_ba"].v1)
+    airborne = None
+    if P.n_balls == 3:
+        # В начале серии третий мяч уже летит от A к B с предыдущего такта.
+        age = P.T_switch + t0
+        airborne = S["par_ab"].pos(age), S["par_ab"].vel(age)
+    init_state(model, data, ctrl, P, t0, v_ball=S["par_ba"].v1,
+               v_ball2=S["par_ab"].v1 if P.n_balls >= 2 else None, airborne=airborne)
     if interactive:
         from mujoco import viewer
         with viewer.launch_passive(model, data) as window:
             window.cam.azimuth, window.cam.elevation, window.cam.distance = 90, 0, 3.2
-            window.cam.lookat[:] = (P.xB_base/2, 0, .6)
+            apex = max(S["par_ab"].H, S["par_ba"].H)
+            window.cam.distance = max(3.2, 1.45*(apex+.6))
+            window.cam.lookat[:] = (P.xB_base/2, 0, max(.6, (apex-.3)/2))
             return _integrate(P, S, alpha, model, data, ctrl, t0, window, log_dt)
     return _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt)
 
@@ -81,18 +95,19 @@ def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
 def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
     import time
     start = time.monotonic()
-    bx, bz = model.joint("bx").id, model.joint("bz").id
-    ax_, az_ = model.jnt_qposadr[bx], model.jnt_qposadr[bz]
-    vx_, vz_ = model.jnt_dofadr[bx], model.jnt_dofadr[bz]
+    suffixes = ("", "2", "3")[:P.n_balls]
+    joints = [[model.joint("b"+axis+s).id for axis in "xz"] for s in suffixes]
+    pos, vel = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
+    balls = {model.geom("ballgeom"+s).id: i for i, s in enumerate(suffixes)}
+    cups = {i: hand for hand, n in enumerate("AB") for i, body in enumerate(model.geom_bodyid)
+            if body == model.body("cup"+n).id}
     sA, sB = model.site("handA").id, model.site("handB").id
-    n_log = int(round(log_dt / P.dt)); step = 0
-    rec = {k: [] for k in ("t", "ball", "vball", "handA", "handB", "fA", "fB", "err", "tau", "nA", "nB", "q")}
+    n_log = max(1, round(log_dt / P.dt))
+    rec = {k: [] for k in ("t", "handA", "handB", "err", "tau", "nA", "nB", "q")}
+    logs = [dict(ball=[], vball=[], fA=[], fB=[]) for _ in suffixes]
+    collision_time = None
     n_steps = int(round((S["t_end"] - t0) / P.dt))
-    # ловли, для которых нужен пересчёт: (ловящая рука, плановое время ловли, парабола)
-    todo = []
-    for n, par in (("A", S["par_ba"]), ("B", S["par_ab"])):
-        for k in S[n + "_knots"]:
-            if np.allclose(k[2], par.v1) and k[3][1] < 0 and k[0] > t0 + 1e-6: todo.append([n, k[0], par, False])
+    todo = deque(S["catches"])
     replans = []
     steps_late = round(P.delay/P.dt)
     history = deque(maxlen=steps_late+1)
@@ -106,27 +121,34 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
         if P.moving:
             data.qpos[pos_idx] = positions[step]
             data.qvel[vel_idx] = velocities[step]
-        history.append((data.qpos[ax_], data.qpos[az_], data.qvel[vx_], data.qvel[vz_]))
-        for item in todo:
-            n, tc, par, done = item
-            if P.replan and not done and t >= tc - P.t_replan:
-                item[3] = True
-                if len(history) <= steps_late:
-                    replans.append(dict(name=n, t=t, skipped=True))
-                    continue
-                obs = predict(history[0], steps_late*P.dt, P, rng)
-                replans.append(replan_catch(P, S, ctrl, n, tc, t, obs))
+        history.append((data.qpos[pos], data.qvel[vel]))
+        while P.replan and todo and t >= todo[0][0] - P.t_replan:
+            tc, n, target = todo.popleft()
+            if len(history) <= steps_late:
+                event = dict(name=n, t=t, skipped=True)
+            else:
+                xy, v = history[0]
+                obs = predict((*xy[target], *v[target]), steps_late*P.dt, P, rng)
+                event = replan_catch(P, S, ctrl, n, tc, t, obs)
+            replans.append(dict(event, ball=target+1))
         tau, e = ctrl.torque(data, t)
         data.ctrl[:] = tau
         mujoco.mj_step(model, data)
+        if step % n_log == 0 or len(balls) > 1:
+            forces, collision = contact_forces(model, data, balls, cups)
+            if collision and collision_time is None:
+                collision_time = t0 + data.time
         if step % n_log == 0:
             rec["baseB"].append(data.body("link1B").xpos[[0, 2]].copy())
-            f = ball_cup_contacts(model, data)
-            rec["t"].append(t0 + data.time); rec["ball"].append([data.qpos[ax_], data.qpos[az_]])
-            rec["vball"].append([data.qvel[vx_], data.qvel[vz_]])
+            rec["t"].append(t0 + data.time)
+            for i, log in enumerate(logs):
+                log["ball"].append(data.qpos[pos[i]])
+                log["vball"].append(data.qvel[vel[i]])
+                log["fA"].append(forces[i, 0])
+                log["fB"].append(forces[i, 1])
             rec["handA"].append(data.site_xpos[sA][[0, 2]].copy()); rec["handB"].append(data.site_xpos[sB][[0, 2]].copy())
             rec["nA"].append(data.site_xmat[sA].reshape(3, 3)[[0, 2], 2].copy()); rec["nB"].append(data.site_xmat[sB].reshape(3, 3)[[0, 2], 2].copy())
-            rec["fA"].append(f["A"]); rec["fB"].append(f["B"]); rec["err"].append(e.copy()); rec["tau"].append(tau.copy())
+            rec["err"].append(e.copy()); rec["tau"].append(tau.copy())
             rec["q"].append(data.qpos[ctrl.qadr].copy())
         if view is not None and step % 20 == 0:
             if not view.is_running():
@@ -134,13 +156,17 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
             view.sync()
             time.sleep(max(0., start + data.time - time.monotonic()))
     R = {k: np.array(v) for k, v in rec.items()}
-    R.update(replans=replans, S=S, P=P, alpha=alpha, model=model)
+    R["balls"] = [{k: np.array(v) for k, v in log.items()} for log in logs]
+    R.update(R["balls"][0])  # совместимость с отчётами этапов 1 и 2
+    R.update(collision_time=collision_time, replans=replans, S=S, P=P, alpha=alpha, model=model)
     return R
 
 
-def analyse(R, tol_contact=1e-3):
+def analyse(R, tol_contact=1e-3, ball_index=0):
     """События: уход мяча из чашки (бросок) и новый контакт с чашкой партнёра (ловля)."""
     P, S = R["P"], R["S"]; t = R["t"]
+    if ball_index:
+        R = {**R, **R["balls"][ball_index]}
     inA, inB = R["fA"] > tol_contact, R["fB"] > tol_contact
     contact = inA | inB
     ev = []; i = 0; n = len(t)

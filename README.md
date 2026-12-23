@@ -1,3 +1,5 @@
+**[Этап 3 — запуск, расчёт и результаты экспериментов с одним, двумя и тремя мячами](STAGE3.md)**
+
 **[Этап 2 — запуск, расчёт и результаты экспериментов](STAGE2.md)**
 
 # Жонглирование двумя 2-звенными манипуляторами — этап 1
@@ -102,3 +104,22 @@
 ![Сравнение режимов](output/stage2_v2/comparison.png)
 
 [Прогоны](output/stage2_v2/runs.csv) · [Отдельные передачи](output/stage2_v2/transfers.csv) · [Анимация](output/stage2_v2/demo/juggling.gif) · [Команды и параметры](STAGE2.md)
+
+## Этап 3
+
+Руки обмениваются мячами по дугам разной высоты. Число мячей задаёт `--balls`, время полёта A→B — `--high_flight`, время полёта B→A — `--flight`. Интервал между бросками задаётся в секундах через `--switch_interval`.
+
+```bash
+cd code
+python run.py --stage3 --balls 2
+python run.py --stage3 --balls 3
+```
+
+| Мячей | Ловли | Мин. зазор, мм | Результаты за четыре цикла |
+|---:|---:|---:|---|
+| 2 | 16/16 | 88,9 | [Анимация](output/stage3/juggling_2.gif) · [Траектории](output/stage3/trajectories_2.png) · [Силы и ошибки](output/stage3/contact_forces_2.png) · [Зазор](output/stage3/results_2.png) · [Передачи](output/stage3/events_2.csv) |
+| 3 | 24/24 | 149,7 | [Анимация](output/stage3/juggling_3.gif) · [Траектории](output/stage3/trajectories_3.png) · [Силы и ошибки](output/stage3/contact_forces_3.png) · [Зазор](output/stage3/results_3.png) · [Передачи](output/stage3/events_3.csv) |
+
+В обоих прогонах каждый мяч пойман восемь раз. При трёх мячах один из них в начале расчёта уже летит от A к B. Столкновений в этих сериях не было.
+
+[Команды и параметры](STAGE3.md) · [Изменения относительно GitHub](STAGE3.md#изменения-относительно-github)
