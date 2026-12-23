@@ -62,6 +62,8 @@ class Params:
     use_3d: bool = False
     dh_A: list | None = None
     dh_B: list | None = None
+    adaptive: bool = False      # включить онлайн-оценку кинематики
+    adapt_gain: float = 0.5     # скорость адаптации
 
     # этап 3
     T_switch: float | None = None  # интервал между тактами, с

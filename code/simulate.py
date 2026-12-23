@@ -1,22 +1,26 @@
-"""Запуск жонглирования в MuJoCo: симуляция, события (бросок/ловля), сравнение с параболами. Результат — словарь."""
+"""Запуск жонглирования в MuJoCo: симуляция, события (бросок/ловля), сравнение с параболами, адаптация кинематики."""
 import numpy as np, mujoco
 from params import Params, G
 from planner import build_schedule, Path, refine_holds
 from collections import deque
-from juggle import base_indices, build_model, joint_traj, Controller, init_state
+from juggle import base_indices, build_model, joint_traj, Controller, init_state, _arm_dh
+from adaptive_controller import OnlineKinematicsEstimator
 
 
 def choose_alpha(P, S, tabs):
+    """Поворот чашки: нормаль вертикальна в середине фазы удержания."""
     al = {}
     for n in "AB":
         tb = tabs[n]
         tc = P.T_ab + P.T_hold + P.T_ba if n == "A" else P.T_ab
         k = np.argmin(abs(tb["t"] - (tc + P.T_hold / 2)))
-        al[n] = -(tb["q"][k, 0] + tb["q"][k, 1]) if tb["q"].shape[1] >= 2 else 0.0
+        q = tb["q"][k]
+        al[n] = -(q[0] + q[1]) if len(q) >= 2 else 0.0
     return al
 
 
 def contact_forces(model, data, balls, cups):
+    """Строка на каждый мяч, столбцы A и B. Фиксируем столкновения мячей отдельно."""
     forces = np.zeros((len(balls), 2))
     collision = False
     f6 = np.zeros(6)
@@ -35,6 +39,7 @@ def contact_forces(model, data, balls, cups):
 
 
 def predict(sample, age, P, rng):
+    """Экстраполяция за время задержки датчика при свободном полёте."""
     if not (age or P.noise or P.velocity_noise):
         return sample
     if P.use_3d:
@@ -51,9 +56,10 @@ def predict(sample, age, P, rng):
 
 
 def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
+    """Обратная связь: по наблюдаемому состоянию мяча предсказываем точку/время/скорость ловли и перепланируем руку."""
+    target = P.cA if name == "A" else P.cB
     if P.use_3d:
         x, y, z, vx, vy, vz = observation
-        target = P.cA if name == "A" else P.cB
         zc = target[2]
         if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0:
             return dict(name=name, t=t, skipped=True)
@@ -77,7 +83,6 @@ def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
         return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, y_new=yc, x_plan=target[0])
     # 2D
     x, z, vx, vz = observation
-    target = P.cA if name == "A" else P.cB
     zc = target[1]
     if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0:
         return dict(name=name, t=t, skipped=True)
@@ -107,8 +112,9 @@ def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
     alpha = choose_alpha(P, S, tabs)
     model, data = build_model(P, alpha)
     gains = dict(kp=10000., kd=200., compensate_damping=True) if P.T_switch is not None else {}
-    n_per_arm = tabs["A"]["q"].shape[1]
-    ctrl = Controller(model, tabs, wrist=P.wrist and not P.use_3d, n_per_arm=n_per_arm, **gains)
+    ctrl = Controller(model, tabs, wrist=P.wrist and not P.use_3d, **gains)
+    estA = OnlineKinematicsEstimator(_arm_dh(P, "A"), gain=P.adapt_gain, use_2d=not P.use_3d) if getattr(P, "adaptive", False) else None
+    estB = OnlineKinematicsEstimator(_arm_dh(P, "B"), gain=P.adapt_gain, use_2d=not P.use_3d) if getattr(P, "adaptive", False) else None
     t0 = -P.T_hold
     airborne = None
     if P.n_balls == 3:
@@ -126,11 +132,11 @@ def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
                 apex = max(S["par_ab"].H, S["par_ba"].H)
             window.cam.distance = max(3.2, 1.45 * (apex + .6))
             window.cam.lookat[:] = (P.xB_base / 2, 0, max(.6, (apex - .3) / 2))
-            return _integrate(P, S, alpha, model, data, ctrl, t0, window, log_dt)
-    return _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt)
+            return _integrate(P, S, alpha, model, data, ctrl, t0, window, log_dt, estA=estA, estB=estB)
+    return _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt, estA=estA, estB=estB)
 
 
-def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
+def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt, estA=None, estB=None):
     import time
     start = time.monotonic()
     suffixes = ("", "2", "3")[:P.n_balls]
@@ -180,6 +186,17 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
             if collision and collision_time is None:
                 collision_time = t0 + data.time
         if step % n_log == 0:
+            if estA is not None:
+                q_A = data.qpos[ctrl.qadr[ctrl.arm["A"]]]
+                base_A = (P.xA_base, 0.0, P.z_sh) if P.use_3d else (P.xA_base, P.z_sh)
+                estA.update(q_A, data.site_xpos[sA], base_A)
+            if estB is not None:
+                q_B = data.qpos[ctrl.qadr[ctrl.arm["B"]]]
+                if P.moving:
+                    base_B = data.body("link1B").xpos if P.use_3d else data.body("link1B").xpos[[0, 2]]
+                else:
+                    base_B = (P.xB_base, 0.0, P.zB_base) if P.use_3d else (P.xB_base, P.zB_base)
+                estB.update(q_B, data.site_xpos[sB], base_B)
             if P.use_3d:
                 rec["baseB"].append(data.body("link1B").xpos.copy())
             else:
@@ -209,10 +226,17 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt):
     R["balls"] = [{k: np.array(v) for k, v in log.items()} for log in logs]
     R.update(R["balls"][0])
     R.update(collision_time=collision_time, replans=replans, S=S, P=P, alpha=alpha, model=model)
+    if estA is not None:
+        R["dh_hat_A"] = np.array(estA.dh_hat, dtype=float)
+        R["adapt_err_A"] = np.array(estA.history, dtype=float)
+    if estB is not None:
+        R["dh_hat_B"] = np.array(estB.dh_hat, dtype=float)
+        R["adapt_err_B"] = np.array(estB.history, dtype=float)
     return R
 
 
 def analyse(R, tol_contact=1e-3, ball_index=0):
+    """События: уход мяча из чашки (бросок) и новый контакт с чашкой партнёра (ловля)."""
     P, S = R["P"], R["S"]; t = R["t"]
     if ball_index:
         R = {**R, **R["balls"][ball_index]}
