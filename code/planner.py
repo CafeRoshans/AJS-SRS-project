@@ -45,16 +45,42 @@ def eval_poly(c, tau):
     return p, v, a
 
 
+def support_path(k0, k1):
+    """Путь удержания для перехода между сильно различающимися скоростями."""
+    from math import comb
+    t0, p0, v0, g = k0
+    t1, p1, v1, _ = k1
+    T = t1 - t0
+    dv = v1 - v0 - g * T
+    dp = (p1 - p0 - v0 * T - g * T**2 / 2) / T
+    n = 6
+    mu = 2 / (n + 2)
+    early = (dp - mu * dv) / (1 - 2 * mu)
+    late = dv - early
+    coeff = np.zeros((n + 3, 2))
+    coeff[:3] = p0, v0, g / 2
+    for weight, m in [(early, 1), (late, n - 1)]:
+        for j in range(n - m + 1):
+            power = m + j
+            coeff[power + 2] += (weight * n * (n + 1) * comb(n - m, j) * (-1)**j
+                                 / (T**(power + 1) * (power + 2) * (power + 1)))
+    return coeff
+
+
 class Path:
-    """Кусочно-квинтическая траектория по узлам [(t, p, v, a), ...]; вне [t_first, t_last] — удержание."""
-    def __init__(self, knots, dim=None):
+    """Кусочно-полиномиальная траектория по узлам (t, p, v, a)."""
+    def __init__(self, knots, shape_hold=False, dim=None):
         self.knots = knots
         if dim is None:
             dim = len(knots[0][1]) if len(knots) else 2
         self.dim = dim
-        self.segs = [(knots[i][0], knots[i + 1][0],
-                      quintic(knots[i][0], knots[i + 1][0], knots[i][1:], knots[i + 1][1:]))
-                     for i in range(len(knots) - 1)]
+        self.segs = []
+        for a, b in zip(knots, knots[1:]):
+            if shape_hold and _is_free(a) and _is_free(b):
+                coeff = support_path(a, b)
+            else:
+                coeff = quintic(a[0], b[0], a[1:], b[1:])
+            self.segs.append((a[0], b[0], coeff))
 
     def __call__(self, t):
         t = np.atleast_1d(np.asarray(t, float))
@@ -75,8 +101,7 @@ def _is_free(k):
 
 
 def refine_holds(knots, margin=0.25):
-    """Между узлом ловли и узлом броска (оба: a=(0,-g)) вставляет промежуточный узел, подобранный так, чтобы вертикальное
-    ускорение схвата не опускалось ниже -g (сила на мяч f_z=a_z+g остаётся ≥ 0, мяч не отрывается от чашки)."""
+    """Между узлом ловли и узлом броска (оба: a=(0,-g)) вставляет промежуточный узел."""
     from scipy.optimize import minimize
     out = [knots[0]]
     for k0, k1 in zip(knots[:-1], knots[1:]):
@@ -104,8 +129,38 @@ def refine_holds(knots, margin=0.25):
 
 
 # ------------------------------------------------------------------ расписание цикла
+def exchange_schedule(P, par_ab, par_ba, rdyA, rdyB):
+    """Два встречных броска за обмен. Через P.n_balls тактов повторяется порядок мячей."""
+    T = P.T_switch
+    n_steps = P.n_balls * P.n_cycles
+    g, zero = np.array([0.0, -G]), np.zeros(2)
+    off = np.array([0.0, -P.cup_d])
+    catches = []
+    S = dict(par_ab=par_ab, par_ba=par_ba, Tcyc=P.n_balls * T,
+             t_end=n_steps * T - 0.08, catches=catches)
+    for name, par_in, par_out, ready, sign in (
+            ("A", par_ba, par_ab, rdyA, 1), ("B", par_ab, par_ba, rdyB, -1)):
+        catch, throw = par_in.p1 + off, par_out.p0 + off
+        after = throw + [sign * P.dx_after, P.dz_after]
+        knots = [(-P.T_hold, catch, par_in.v1, g)]
+        for k in range(n_steps):
+            t = k * T
+            tc = t + (P.t_catch_ab if name == "B" else P.T_ba)
+            target = (k + (1 if name == "A" else 2)) % P.n_balls
+            catches.append((tc, name, target))
+            knots.extend([(t, throw, par_out.v0, g),
+                          (t + P.T_ret1, after, zero, zero),
+                          (tc - P.T_ret2, catch + ready, zero, zero),
+                          (tc, catch, par_in.v1, g)])
+        knots.append((n_steps * T, throw, par_out.v0, g))
+        S[name + "_knots"] = knots
+        S[name] = Path(knots, shape_hold=P.n_balls == 3)
+    catches.sort()
+    return S
+
+
 def build_schedule(P: Params):
-    """Возвращает словарь с траекториями схвата (опорной точки чашки) рук A и B, моментами событий и параболом."""
+    """Возвращает словарь с траекториями схвата (опорной точки чашки) рук A и B, моментами событий и параболами."""
     if P.use_3d:
         from parabola_3d import two_parabolas_3d
         par_ab, par_ba = two_parabolas_3d(P)
@@ -126,14 +181,21 @@ def build_schedule(P: Params):
         return -par.v1 * tr + tail
 
     rdyA, rdyB = ready(par_ba), ready(par_ab)
-    Tcyc = P.T_ab + P.T_ba + 2 * P.T_hold
-    A_knots, B_knots = [], []
+    if P.n_balls >= 2:
+        return exchange_schedule(P, par_ab, par_ba, rdyA, rdyB)
+    Tcyc = (2 * P.T_switch if P.T_switch is not None
+            else P.T_ab + P.T_ba + 2 * P.T_hold)
+    A_knots, B_knots, catches = [], [], []
     tw = P.T_hold
     A_knots += [(-tw, cA, par_ba.v1, g), (0.0, tA, par_ab.v0, g)]
     B_knots += [(0.0, cB + rdyB, zero, zero)]
     for k in range(P.n_cycles):
         t0 = k * Tcyc
-        tcB = t0 + P.T_ab; ttB = tcB + P.T_hold; tcA = ttB + P.T_ba; ttA2 = tcA + P.T_hold
+        tcB = t0 + P.T_ab
+        ttB = t0 + P.T_switch if P.T_switch is not None else tcB + P.T_hold
+        tcA = ttB + P.T_ba
+        ttA2 = t0 + Tcyc if P.T_switch is not None else tcA + P.T_hold
+        catches.extend([(tcB, "B", 0), (tcA, "A", 0)])
         B_knots += [(tcB - P.T_ret2, cB + rdyB, zero, zero), (tcB, cB, par_ab.v1, g), (ttB, tB, par_ba.v0, g),
                     (ttB + P.T_ret1, tB + np.array([-P.dx_after, P.dz_after]), zero, zero)]
         A_knots += [(t0 + P.T_ret1, tA + np.array([P.dx_after, P.dz_after]), zero, zero),
@@ -151,8 +213,10 @@ def build_schedule(P: Params):
     A_knots, B_knots = clean(A_knots), clean(B_knots)
     if P.refine_hold:
         A_knots, B_knots = refine_holds(A_knots), refine_holds(B_knots)
-    return dict(A=Path(A_knots, dim=len(g)), B=Path(B_knots, dim=len(g)), par_ab=par_ab, par_ba=par_ba, Tcyc=Tcyc,
-                t_end=max(A_knots[-1][0], B_knots[-1][0]) + 0.1, A_knots=A_knots, B_knots=B_knots)
+    return dict(A=Path(A_knots, dim=len(g)), B=Path(B_knots, dim=len(g)), par_ab=par_ab, par_ba=par_ba, Tcyc=Tcyc, catches=catches,
+                t_end=(P.n_cycles * Tcyc - 0.08 if P.T_switch is not None
+                       else max(A_knots[-1][0], B_knots[-1][0]) + 0.1),
+                A_knots=A_knots, B_knots=B_knots)
 
 
 if __name__ == "__main__":
