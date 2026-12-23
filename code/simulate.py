@@ -1,4 +1,4 @@
-"""Запуск жонглирования в MuJoCo: симуляция, события (бросок/ловля), сравнение с параболами, адаптация кинематики."""
+"""Запуск жонглирования в MuJoCo: симуляция, события, сравнение с параболами, адаптация."""
 import numpy as np, mujoco
 from params import Params, G
 from planner import build_schedule, Path, refine_holds
@@ -8,7 +8,8 @@ from adaptive_controller import OnlineKinematicsEstimator
 
 
 def choose_alpha(P, S, tabs):
-    """Поворот чашки: нормаль вертикальна в середине фазы удержания."""
+    if P.use_3d:
+        return {n: 0.0 for n in "AB"}
     al = {}
     for n in "AB":
         tb = tabs[n]
@@ -20,7 +21,6 @@ def choose_alpha(P, S, tabs):
 
 
 def contact_forces(model, data, balls, cups):
-    """Строка на каждый мяч, столбцы A и B. Фиксируем столкновения мячей отдельно."""
     forces = np.zeros((len(balls), 2))
     collision = False
     f6 = np.zeros(6)
@@ -39,7 +39,6 @@ def contact_forces(model, data, balls, cups):
 
 
 def predict(sample, age, P, rng):
-    """Экстраполяция за время задержки датчика при свободном полёте."""
     if not (age or P.noise or P.velocity_noise):
         return sample
     if P.use_3d:
@@ -56,7 +55,6 @@ def predict(sample, age, P, rng):
 
 
 def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
-    """Обратная связь: по наблюдаемому состоянию мяча предсказываем точку/время/скорость ловли и перепланируем руку."""
     target = P.cA if name == "A" else P.cB
     if P.use_3d:
         x, y, z, vx, vy, vz = observation
@@ -81,7 +79,6 @@ def replan_catch(P, S, ctrl, name, tc_plan, t, observation):
         S[name] = newpath; S[name + "_knots"] = new
         ctrl.tabs[name] = joint_traj(P, S, name, path=newpath, t_from=t - 1e-3)
         return dict(name=name, t=t, tc_plan=tc_plan, tc_new=tc, x_new=xc, y_new=yc, x_plan=target[0])
-    # 2D
     x, z, vx, vz = observation
     zc = target[1]
     if z < 0.1 or vz**2 - 2 * G * (zc - z) < 0:
@@ -112,7 +109,7 @@ def simulate(P: Params, view=None, log_dt=1e-3, interactive=False):
     alpha = choose_alpha(P, S, tabs)
     model, data = build_model(P, alpha)
     gains = dict(kp=10000., kd=200., compensate_damping=True) if P.T_switch is not None else {}
-    ctrl = Controller(model, tabs, wrist=P.wrist and not P.use_3d, **gains)
+    ctrl = Controller(model, tabs, wrist=P.wrist, **gains)
     estA = OnlineKinematicsEstimator(_arm_dh(P, "A"), gain=P.adapt_gain, use_2d=not P.use_3d) if getattr(P, "adaptive", False) else None
     estB = OnlineKinematicsEstimator(_arm_dh(P, "B"), gain=P.adapt_gain, use_2d=not P.use_3d) if getattr(P, "adaptive", False) else None
     t0 = -P.T_hold
@@ -198,7 +195,7 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt, estA=None, estB
                     base_B = (P.xB_base, 0.0, P.zB_base) if P.use_3d else (P.xB_base, P.zB_base)
                 estB.update(q_B, data.site_xpos[sB], base_B)
             if P.use_3d:
-                rec["baseB"].append(data.body("link1B").xpos.copy())
+                rec["baseB"].append(data.body("yawB").xpos.copy())
             else:
                 rec["baseB"].append(data.body("link1B").xpos[[0, 2]].copy())
             rec["t"].append(t0 + data.time)
@@ -236,7 +233,6 @@ def _integrate(P, S, alpha, model, data, ctrl, t0, view, log_dt, estA=None, estB
 
 
 def analyse(R, tol_contact=1e-3, ball_index=0):
-    """События: уход мяча из чашки (бросок) и новый контакт с чашкой партнёра (ловля)."""
     P, S = R["P"], R["S"]; t = R["t"]
     if ball_index:
         R = {**R, **R["balls"][ball_index]}
@@ -247,10 +243,13 @@ def analyse(R, tol_contact=1e-3, ball_index=0):
         if contact[i] and not contact[i + 1]:
             who = "A" if inA[i] else "B"
             j = i + 1
-            while j < n and not contact[j]: j += 1
-            if j >= n: break
+            while j < n and not contact[j]:
+                j += 1
+            if j >= n:
+                break
             catcher = "A" if inA[j] else "B"
-            ev.append(dict(thrower=who, catcher=catcher, i_rel=i + 1, i_catch=j, t_rel=t[i + 1], t_catch=t[j]))
+            ev.append(dict(thrower=who, catcher=catcher, i_rel=i + 1, i_catch=j,
+                           t_rel=t[i + 1], t_catch=t[j]))
             i = j
         else:
             i += 1
@@ -260,7 +259,8 @@ def analyse(R, tol_contact=1e-3, ball_index=0):
         par = S["par_ab"] if e["thrower"] == "A" else S["par_ba"]
         tn = np.arange(e["i_rel"], e["i_catch"] + 1)
         tau_f = t[tn] - e["t_rel"]
-        v_rel = R["vball"][e["i_rel"]]; p_rel = R["ball"][e["i_rel"]]
+        v_rel = R["vball"][e["i_rel"]]
+        p_rel = R["ball"][e["i_rel"]]
         dev_nom = np.linalg.norm(
             R["ball"][tn] - (np.array(par.p0) + (par.v0 * tau_f[:, None]) + 0.5 * g_vec * tau_f[:, None] ** 2),
             axis=1)
@@ -278,4 +278,4 @@ if __name__ == "__main__":
     print("бросков/ловель:", len(ev))
     for k, e in enumerate(ev):
         print(f"{k}: {e['thrower']}→{e['catcher']} уход t={e['t_rel']:.3f}  полёт {e['T_fl']:.3f} (план {e['T_plan']:.3f})  "
-              f"|Δv_броска|={e['dv']:.3f} м/с  макс.откл. от параболы {1e3*e['dev_max']:.1f} мм  |Δp_ловли|={1e3*e['dp_catch']:.1f} мм")
+              f"|Δv_броска|={e['dv']:.3f} м/с  макс.откл. {1e3*e['dev_max']:.1f} мм  |Δp_ловли|={1e3*e['dp_catch']:.1f} мм")

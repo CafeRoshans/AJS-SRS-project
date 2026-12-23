@@ -1,18 +1,17 @@
-"""Планирование движения рук: кинематика двухзвенника, траектории схвата (кинематика + расписание цикла)."""
+"""Планирование движения рук: кинематика, траектории схвата, расписание цикла."""
 import numpy as np
 from params import Params, G
 from parabola import two_parabolas
 
 
-# ------------------------------------------------------------------ кинематика двухзвенника (плоскость x-z)
 def fk(q, l1, l2, base):
     q = np.asarray(q, float)
     a1, a12 = q[..., 0], q[..., 0] + q[..., 1]
-    return np.stack([base[0] + l1 * np.cos(a1) + l2 * np.cos(a12), base[1] + l1 * np.sin(a1) + l2 * np.sin(a12)], axis=-1)
+    return np.stack([base[0] + l1 * np.cos(a1) + l2 * np.cos(a12),
+                     base[1] + l1 * np.sin(a1) + l2 * np.sin(a12)], axis=-1)
 
 
 def ik(p, l1, l2, base, elbow_up=True):
-    """Обратная задача: положение схвата p -> (θ1, θ2)."""
     x, z = p[..., 0] - base[0], p[..., 1] - base[1]
     c2 = (x**2 + z**2 - l1**2 - l2**2) / (2 * l1 * l2)
     if np.any(np.abs(c2) > 1):
@@ -24,14 +23,17 @@ def ik(p, l1, l2, base, elbow_up=True):
     return np.stack([th1, th2], axis=-1)
 
 
-# ------------------------------------------------------------------ квинтический сплайн по узлам (t, p, v, a)
 def quintic(t0, t1, s0, s1):
-    """Полином 5-й степени между (p0,v0,a0) и (p1,v1,a1); s=(p,v,a) — векторы."""
     T = t1 - t0
-    p0, v0, a0 = [np.asarray(x, float) for x in s0]; p1, v1, a1 = [np.asarray(x, float) for x in s1]
+    p0, v0, a0 = [np.asarray(x, float) for x in s0]
+    p1, v1, a1 = [np.asarray(x, float) for x in s1]
     c0, c1, c2 = p0, v0, a0 / 2
-    A = np.array([[T**3, T**4, T**5], [3 * T**2, 4 * T**3, 5 * T**4], [6 * T, 12 * T**2, 20 * T**3]])
-    rhs = np.stack([p1 - (c0 + c1 * T + c2 * T**2), v1 - (c1 + 2 * c2 * T), a1 - 2 * c2])
+    A = np.array([[T**3, T**4, T**5],
+                  [3 * T**2, 4 * T**3, 5 * T**4],
+                  [6 * T, 12 * T**2, 20 * T**3]])
+    rhs = np.stack([p1 - (c0 + c1 * T + c2 * T**2),
+                    v1 - (c1 + 2 * c2 * T),
+                    a1 - 2 * c2])
     c3, c4, c5 = np.linalg.solve(A, rhs)
     return (c0, c1, c2, c3, c4, c5)
 
@@ -45,7 +47,6 @@ def eval_poly(c, tau):
 
 
 def support_path(k0, k1):
-    """Путь удержания для перехода между сильно различающимися скоростями."""
     from math import comb
     t0, p0, v0, g = k0
     t1, p1, v1, _ = k1
@@ -68,7 +69,6 @@ def support_path(k0, k1):
 
 
 class Path:
-    """Кусочно-полиномиальная траектория по узлам (t, p, v, a)."""
     def __init__(self, knots, shape_hold=False, dim=None):
         self.knots = knots
         if dim is None:
@@ -84,7 +84,9 @@ class Path:
 
     def __call__(self, t):
         t = np.atleast_1d(np.asarray(t, float))
-        P = np.zeros((len(t), self.dim)); V = np.zeros_like(P); A = np.zeros_like(P)
+        P = np.zeros((len(t), self.dim))
+        V = np.zeros_like(P)
+        A = np.zeros_like(P)
         P[t <= self.knots[0][0]] = self.knots[0][1]
         P[t >= self.knots[-1][0]] = self.knots[-1][1]
         for t0, t1, c in self.segs:
@@ -94,33 +96,37 @@ class Path:
         return P, V, A
 
 
-# ------------------------------------------------------------------ уточнение фазы удержания
 def _is_free(k):
     return (abs(k[3][0]) < 1e-9 and abs(k[3][-1] + G) < 1e-9
             and np.linalg.norm(k[2]) > 1e-9)
 
 
 def refine_holds(knots, margin=0.25):
-    """Между узлом ловли и узлом броска (оба: a=(0,-g)) вставляет промежуточный узел."""
     from scipy.optimize import minimize
     out = [knots[0]]
     for k0, k1 in zip(knots[:-1], knots[1:]):
         if _is_free(k0) and _is_free(k1) and k1[0] - k0[0] > 0.05:
-            T = k1[0] - k0[0]; tm = 0.5 * (k0[0] + k1[0])
+            T = k1[0] - k0[0]
+            tm = 0.5 * (k0[0] + k1[0])
             c = quintic(k0[0], k1[0], k0[1:], k1[1:])
             p0, v0, a0 = [u[0] for u in eval_poly(c, np.array([T / 2]))]
-            ts = np.linspace(0, T, 60); sh = np.sin(np.pi * ts / T) ** 2
+            ts = np.linspace(0, T, 60)
+            sh = np.sin(np.pi * ts / T) ** 2
 
             def build(x):
-                m = (tm, np.array([*p0[:-1], x[0]]), np.array([*v0[:-1], x[1]]),
+                m = (tm, np.array([*p0[:-1], x[0]]),
+                     np.array([*v0[:-1], x[1]]),
                      np.array([*a0[:-1], x[2]]))
                 return [k0, m, k1]
 
             def cost(x):
-                kn = build(x); Pth = Path(kn); _, _, A = Pth(k0[0] + ts)
+                kn = build(x)
+                Pth = Path(kn)
+                _, _, A = Pth(k0[0] + ts)
                 viol = np.maximum(0, margin * G * sh - (A[:, -1] + G))
                 return (1e3 * np.sum(viol**2) + 1e-3 * np.mean(A[:, -1]**2)
                         + 1e-3 * np.sum(np.abs(np.diff(A[:, -1]))))
+
             r = minimize(cost, [p0[-1], v0[-1], a0[-1]], method="Nelder-Mead",
                          options=dict(xatol=1e-4, fatol=1e-6, maxiter=1500))
             out.append(build(r.x)[1])
@@ -128,9 +134,7 @@ def refine_holds(knots, margin=0.25):
     return out
 
 
-# ------------------------------------------------------------------ расписание цикла
 def exchange_schedule(P, par_ab, par_ba, rdyA, rdyB):
-    """Два встречных броска за обмен. Через P.n_balls тактов повторяется порядок мячей."""
     T = P.T_switch
     n_steps = P.n_balls * P.n_cycles
     if P.use_3d:
@@ -167,7 +171,6 @@ def exchange_schedule(P, par_ab, par_ba, rdyA, rdyB):
 
 
 def build_schedule(P: Params):
-    """Возвращает словарь с траекториями схвата (опорной точки чашки) рук A и B, моментами событий и параболами."""
     if P.use_3d:
         from parabola_3d import two_parabolas_3d
         par_ab, par_ba = two_parabolas_3d(P)
@@ -207,10 +210,14 @@ def build_schedule(P: Params):
         tcA = ttB + P.T_ba
         ttA2 = t0 + Tcyc if P.T_switch is not None else tcA + P.T_hold
         catches.extend([(tcB, "B", 0), (tcA, "A", 0)])
-        B_knots += [(tcB - P.T_ret2, cB + rdyB, zero, zero), (tcB, cB, par_ab.v1, g), (ttB, tB, par_ba.v0, g),
+        B_knots += [(tcB - P.T_ret2, cB + rdyB, zero, zero),
+                    (tcB, cB, par_ab.v1, g),
+                    (ttB, tB, par_ba.v0, g),
                     (ttB + P.T_ret1, tB + after_B, zero, zero)]
         A_knots += [(t0 + P.T_ret1, tA + after_A, zero, zero),
-                    (tcA - P.T_ret2, cA + rdyA, zero, zero), (tcA, cA, par_ba.v1, g), (ttA2, tA, par_ab.v0, g)]
+                    (tcA - P.T_ret2, cA + rdyA, zero, zero),
+                    (tcA, cA, par_ba.v1, g),
+                    (ttA2, tA, par_ab.v0, g)]
         if k < P.n_cycles - 1:
             B_knots += [(tcB + Tcyc - P.T_ret2, cB + rdyB, zero, zero)]
     A_knots += [(A_knots[-1][0] + P.T_ret1, tA + after_A, zero, zero)]
@@ -218,29 +225,15 @@ def build_schedule(P: Params):
     def clean(kn):
         out = [kn[0]]
         for k in kn[1:]:
-            if k[0] > out[-1][0] + 1e-9: out.append(k)
+            if k[0] > out[-1][0] + 1e-9:
+                out.append(k)
         return out
 
     A_knots, B_knots = clean(A_knots), clean(B_knots)
     if P.refine_hold:
         A_knots, B_knots = refine_holds(A_knots), refine_holds(B_knots)
-    return dict(A=Path(A_knots, dim=len(g)), B=Path(B_knots, dim=len(g)), par_ab=par_ab, par_ba=par_ba, Tcyc=Tcyc, catches=catches,
+    return dict(A=Path(A_knots, dim=len(g)), B=Path(B_knots, dim=len(g)),
+                par_ab=par_ab, par_ba=par_ba, Tcyc=Tcyc, catches=catches,
                 t_end=(P.n_cycles * Tcyc - 0.08 if P.T_switch is not None
                        else max(A_knots[-1][0], B_knots[-1][0]) + 0.1),
                 A_knots=A_knots, B_knots=B_knots)
-
-
-if __name__ == "__main__":
-    P = Params(); S = build_schedule(P)
-    t = np.arange(-P.T_hold, S["t_end"], 1e-3)
-    for n, base in (("A", (P.xA_base, P.z_sh)), ("B", (P.xB_base, P.zB_base))):
-        p, v, a = S[n](t)
-        q = np.unwrap(ik(p, P.l1, P.l2, base, P.elbow_up), axis=0)
-        psi = np.degrees(q[:, 0] + q[:, 1]); print('  θ1+θ2 range', psi.min().round(1), psi.max().round(1))
-        r = np.hypot(p[:, 0] - base[0], p[:, 1] - base[1])
-        print(n, "r: %.3f..%.3f (рабочая зона %.2f)" % (r.min(), r.max(), P.l1 + P.l2),
-              "max|a|=%.1f м/с² (%.1f g)" % (np.abs(a).max(), np.abs(a).max() / G),
-              "max|v|=%.2f" % np.abs(v).max(),
-              "θ2 [%.0f..%.0f]°" % tuple(np.degrees([q[:, 1].min(), q[:, 1].max()])),
-              "θ1 [%.0f..%.0f]°" % tuple(np.degrees([q[:, 0].min(), q[:, 0].max()])),
-              "z_min схвата=%.3f" % p[:, 1].min())

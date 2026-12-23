@@ -1,10 +1,9 @@
-"""Онлайн-адаптация параметров кинематики (длин звеньев DH) по наблюдаемому положению схвата."""
+"""Онлайн-адаптация длин звеньев DH по ошибке в рабочем пространстве."""
 import numpy as np
 from kinematics_dh import fk_dh, base_pose_2d, base_pose_3d
 
 
 class OnlineKinematicsEstimator:
-    """Рекурсивная оценка длин звеньев a_i в DH-параметрах по ошибке в рабочем пространстве."""
     def __init__(self, dh_nominal, gain=0.5, use_2d=False):
         self.dh_hat = [list(p) for p in dh_nominal]
         self.gain = float(gain)
@@ -20,6 +19,7 @@ class OnlineKinematicsEstimator:
             x_meas = x_meas[[0, 2]]
         err = x_meas - x_pred
         err_norm = float(np.linalg.norm(err))
+
         for i in range(len(self.dh_hat)):
             a_old = self.dh_hat[i][0]
             eps = 1e-5
@@ -31,6 +31,7 @@ class OnlineKinematicsEstimator:
             denom = float(dx_da @ dx_da) + 1e-6
             step = self.gain * float(err @ dx_da) / denom
             self.dh_hat[i][0] = float(np.clip(a_old + step, 0.05, 2.0))
+
         self.history.append(err_norm)
         return self.dh_hat, err_norm
 
