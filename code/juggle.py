@@ -1,7 +1,8 @@
-"""Модель MuJoCo: два двухзвенных манипулятора с чашками и мячи (плоскость x-z или 3D); управление по расчётному моменту."""
+"""Модель MuJoCo: манипуляторы с произвольным числом звеньев (из DH), чашки и мячи (2D/3D)."""
 import numpy as np, mujoco
 from params import Params, G
-from planner import fk, ik, build_schedule
+from planner import ik
+from kinematics_dh import ik_dh, dh_from_2r, base_pose_3d
 
 CUP_HALF = 0.045
 WALL_LEN = 0.035
@@ -13,31 +14,42 @@ def _quat(angle):
     return [np.cos(angle / 2), 0.0, -np.sin(angle / 2), 0.0]
 
 
+def _arm_dh(P, name):
+    if name == "A" and P.dh_A:
+        return P.dh_A
+    if name == "B" and P.dh_B:
+        return P.dh_B
+    return dh_from_2r(P.l1, P.l2)
+
+
 def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
     """Таблица желаемых углов/скоростей/ускорений суставов вдоль траектории схвата."""
     base = (P.xA_base, P.z_sh) if name == "A" else (P.xB_base, P.zB_base)
+    dh = _arm_dh(P, name)
     t = np.arange(-P.T_hold if t_from is None else t_from, S["t_end"] + 0.05, dt_tab)
     p, _, a = (S[name] if path is None else path)(t)
     relative = p - P.offset(t)[0] if name == "B" and P.moving else p
-    if P.use_3d:
-        dh = P.dh_A if name == "A" and P.dh_A else (P.dh_B if name == "B" and P.dh_B else None)
-        if dh is None or len(dh) <= 2:
-            # 2R в 3D: аналитическая ИК в плоскости x-z (y=0)
-            q = np.unwrap(ik(relative[:, [0, 2]], P.l1, P.l2, base, P.elbow_up), axis=0)
-        else:
-            from kinematics_dh import ik_dh, base_pose_3d
-            bp = base_pose_3d((base[0], 0.0, base[1]))
-            q = np.zeros((len(t), len(dh)))
-            q0 = np.zeros(len(dh))
-            for i in range(len(t)):
-                T_tgt = np.eye(4)
-                T_tgt[:3, 3] = relative[i]
-                q[i] = ik_dh(T_tgt, dh, bp, q0, max_iter=50, check=False, use_2d=False)
-                q0 = q[i]
-            q = np.unwrap(q, axis=0)
+
+    if len(dh) > 2:
+        # Для 3+ звеньев: численная ИК на грубой сетке + интерполяция
+        t_coarse = np.linspace(t[0], t[-1], max(10, int((t[-1] - t[0]) / 0.02) + 1))
+        p_coarse, _, _ = (S[name] if path is None else path)(t_coarse)
+        rel_coarse = p_coarse - P.offset(t_coarse)[0] if name == "B" and P.moving else p_coarse
+        bp = base_pose_3d((base[0], 0.0, base[1]))
+        q_coarse = np.zeros((len(t_coarse), len(dh)))
+        q0 = np.zeros(len(dh))
+        for i in range(len(t_coarse)):
+            T_tgt = np.eye(4)
+            T_tgt[:3, 3] = rel_coarse[i] if P.use_3d else np.array([rel_coarse[i, 0], 0.0, rel_coarse[i, 1]])
+            q_coarse[i] = ik_dh(T_tgt, dh, bp, q0, max_iter=80, check=False, use_2d=False)
+            q0 = q_coarse[i]
+        q_coarse = np.unwrap(q_coarse, axis=0)
+        q = np.column_stack([np.interp(t, t_coarse, q_coarse[:, j]) for j in range(len(dh))])
     else:
-        q = np.unwrap(ik(relative, P.l1, P.l2, base, P.elbow_up), axis=0)
-        if P.wrist:
+        # 2R: быстрая аналитическая ИК (для 3D при y=0 тоже подходит)
+        rel_xz = relative[:, [0, 2]] if P.use_3d else relative
+        q = np.unwrap(ik(rel_xz, dh[0][0], dh[1][0], base, P.elbow_up), axis=0)
+        if P.wrist and not P.use_3d:
             phi = np.arctan2(a[:, 1] + G + P.wrist_eps * G, a[:, 0])
             phi = np.clip(phi, np.pi / 2 - P.wrist_max, np.pi / 2 + P.wrist_max)
             kn = (S[name] if path is None else path).knots; mask = np.zeros(len(t), bool)
@@ -75,32 +87,37 @@ def build_model(P: Params, alpha):
     spec.option.gravity = [0, 0, -G]
     spec.add_material  # noqa
     for nm, xb in (("A", P.xA_base), ("B", P.xB_base)):
-        b1 = spec.worldbody.add_body(name=f"link1{nm}", pos=[xb, 0, P.z_sh if nm == "A" else P.zB_base])
+        dh = _arm_dh(P, nm)
+        b = spec.worldbody.add_body(name=f"link1{nm}", pos=[xb, 0, P.z_sh if nm == "A" else P.zB_base])
         if nm == "B" and P.moving:
             for coord, axis in (("x", [1, 0, 0]), ("z", [0, 0, 1])):
-                b1.add_joint(name="base_" + coord, type=mujoco.mjtJoint.mjJNT_SLIDE,
-                             axis=axis, armature=1e5)
-        b1.add_joint(name=f"q1{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.02)
-        b1.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, P.l1, 0, 0], size=[0.02, 0, 0], mass=0.8,
-                    rgba=[0.3, 0.45, 0.8, 1] if nm == "A" else [0.85, 0.5, 0.2, 1], contype=0, conaffinity=0)
-        b2 = b1.add_body(name=f"link2{nm}", pos=[P.l1, 0, 0])
-        b2.add_joint(name=f"q2{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.02)
-        b2.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, P.l2, 0, 0], size=[0.017, 0, 0], mass=0.5,
-                    rgba=[0.3, 0.45, 0.8, 1] if nm == "A" else [0.85, 0.5, 0.2, 1], contype=0, conaffinity=0)
-        cup = b2.add_body(name=f"cup{nm}", pos=[P.l2, 0, 0], quat=_quat(0.0 if P.wrist and not P.use_3d else alpha[nm]))
+                b.add_joint(name="base_" + coord, type=mujoco.mjtJoint.mjJNT_SLIDE, axis=axis, armature=1e5)
+        prev_a = dh[0][0]
+        last_body = b
+        for i, (a_i, d_i, alpha_i, _) in enumerate(dh):
+            jn = f"q{i+1}{nm}"
+            if i > 0:
+                b = b.add_body(name=f"link{i+1}{nm}", pos=[prev_a, 0, 0])
+            b.add_joint(name=jn, type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.02)
+            b.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0, a_i, 0, 0],
+                       size=[0.02 if i == 0 else 0.017, 0, 0], mass=0.8 if i == 0 else 0.5,
+                       rgba=[0.3, 0.45, 0.8, 1] if nm == "A" else [0.85, 0.5, 0.2, 1],
+                       contype=0, conaffinity=0)
+            prev_a = a_i
+            last_body = b
+        cup = last_body.add_body(name=f"cup{nm}", pos=[prev_a, 0, 0], quat=_quat(0.0 if P.wrist and not P.use_3d else alpha[nm]))
         if P.wrist and not P.use_3d:
-            cup.add_joint(name=f"q3{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.002)
+            cup.add_joint(name=f"qW{nm}", type=mujoco.mjtJoint.mjJNT_HINGE, axis=AXIS, damping=0.002)
         cup.add_site(name=f"hand{nm}", pos=[0, 0, 0], size=[0.006, 0, 0], rgba=[1, 0, 0, 1])
         kw = dict(friction=[0.8, 0.002, 0.0001], solref=[0.006, 1], rgba=[0.55, 0.55, 0.55, 1])
         cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0, 0, -0.005], size=[CUP_HALF, 0.04, 0.005], mass=0.08, **kw)
         for sgn in (+1, -1):
             c = np.array([sgn * (CUP_HALF + WALL_LEN * np.cos(WALL_ANG)), 0, WALL_LEN * np.sin(WALL_ANG)])
-            cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=list(c), quat=_quat(sgn * WALL_ANG),
-                         size=[WALL_LEN, 0.04, 0.003], mass=0.03, **kw)
-        for jn in ([f"q1{nm}", f"q2{nm}"] + ([f"q3{nm}"] if P.wrist and not P.use_3d else [])):
-            lim = 25 if jn.startswith("q3") else 120
-            spec.add_actuator(name=f"m_{jn}", target=jn, trntype=mujoco.mjtTrn.mjTRN_JOINT, gear=[1, 0, 0, 0, 0, 0],
-                              ctrlrange=[-lim, lim], ctrllimited=True)
+            cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=list(c), quat=_quat(sgn * WALL_ANG), size=[WALL_LEN, 0.04, 0.003], mass=0.03, **kw)
+        joints = [f"q{i+1}{nm}" for i in range(len(dh))] + ([f"qW{nm}"] if P.wrist and not P.use_3d else [])
+        for jn in joints:
+            lim = 25 if jn.startswith("qW") else 120
+            spec.add_actuator(name=f"m_{jn}", target=jn, trntype=mujoco.mjtTrn.mjTRN_JOINT, gear=[1, 0, 0, 0, 0, 0], ctrlrange=[-lim, lim], ctrllimited=True)
     _add_ball(spec, P, "", [0.9, 0.15, 0.15, 1])
     if P.n_balls >= 2:
         _add_ball(spec, P, "2", [0.05, 0.7, 0.52, 1])
@@ -111,24 +128,24 @@ def build_model(P: Params, alpha):
 
 
 class Controller:
-    def __init__(self, model, tabs, kp=2500.0, kd=100.0, wrist=False, compensate_damping=False, n_per_arm=None):
+    def __init__(self, model, tabs, kp=2500.0, kd=100.0, wrist=False, compensate_damping=False):
         self.compensate_damping = compensate_damping
         self.m, self.tabs, self.kp, self.kd = model, tabs, kp, kd
-        if n_per_arm is not None:
-            n = n_per_arm
-            self.names = [f"q{i+1}A" for i in range(n)] + [f"q{i+1}B" for i in range(n)]
-        else:
-            self.names = ["q1A", "q2A", "q3A", "q1B", "q2B", "q3B"] if wrist else ["q1A", "q2A", "q1B", "q2B"]
-            n = 3 if wrist else 2
-        self.n = n
+        nA = tabs["A"]["q"].shape[1]
+        nB = tabs["B"]["q"].shape[1]
+        wrist_A = wrist and (nA > 2)
+        wrist_B = wrist and (nB > 2)
+        self.namesA = [f"q{i+1}A" for i in range(nA - (1 if wrist_A else 0))] + (["qWA"] if wrist_A else [])
+        self.namesB = [f"q{i+1}B" for i in range(nB - (1 if wrist_B else 0))] + (["qWB"] if wrist_B else [])
+        self.names = self.namesA + self.namesB
         self.jid = [model.joint(nm).id for nm in self.names]
         self.qadr = np.array([model.jnt_qposadr[j] for j in self.jid])
         self.dadr = np.array([model.jnt_dofadr[j] for j in self.jid])
-        self.arm = {"A": list(range(n)), "B": list(range(n, 2 * n))}
+        self.arm = {"A": list(range(len(self.namesA))), "B": list(range(len(self.namesA), len(self.names)))}
         self.M = np.zeros((model.nv, model.nv))
 
     def desired(self, t):
-        nq = 2 * self.n; qd = np.zeros(nq); vd = np.zeros(nq); ad = np.zeros(nq)
+        nq = len(self.names); qd = np.zeros(nq); vd = np.zeros(nq); ad = np.zeros(nq)
         for nm, idx in self.arm.items():
             tb = self.tabs[nm]; k = np.clip(np.searchsorted(tb["t"], t) - 1, 0, len(tb["t"]) - 2)
             f = np.clip((t - tb["t"][k]) / (tb["t"][k + 1] - tb["t"][k]), 0, 1)
