@@ -55,6 +55,14 @@ class Params:
     velocity_noise: float = 0.0
     seed: int = 42
 
+    # --- 3D и обобщённая кинематика (итерация 1)
+    y_throw: float = 0.0
+    y_catch: float = 0.0
+    motion_z: float = 0.0
+    use_3d: bool = False
+    dh_A: list | None = None
+    dh_B: list | None = None
+
     # этап 3
     T_switch: float | None = None  # интервал между тактами, с
     n_balls: int = 1               # количество мячей
@@ -88,7 +96,10 @@ class Params:
         """Заданное движение B от стартового положения и скорость в плоскости XZ."""
         w = 2*np.pi/self.period
         phase = w*(np.asarray(t)+self.T_hold)
-        amplitude = np.array([self.motion_x, self.motion_y])
+        if self.use_3d:
+            amplitude = np.array([self.motion_x, self.motion_z, self.motion_y])
+        else:
+            amplitude = np.array([self.motion_x, self.motion_y])
         return (np.sin(phase)[..., None]*amplitude,
                 w*np.cos(phase)[..., None]*amplitude)
 
@@ -128,11 +139,28 @@ class Params:
     def xA_base(self): return 0.0
     @property
     def xB_base(self): return self.D + self.dx
+
     @property
-    def tA(self): return np.array([self.xA_base + self.x_hand, self.z_throw])
+    def tA(self):
+        if self.use_3d:
+            return np.array([self.xA_base + self.x_hand, self.y_throw, self.z_throw])
+        return np.array([self.xA_base + self.x_hand, self.z_throw])
+
     @property
-    def cA(self): return np.array([self.xA_base + self.x_hand, self.z_catch])
+    def cA(self):
+        if self.use_3d:
+            return np.array([self.xA_base + self.x_hand, self.y_catch, self.z_catch])
+        return np.array([self.xA_base + self.x_hand, self.z_catch])
+
     @property
-    def tB(self): return np.array([self.xB_base - self.x_hand, self.z_throw + self.dy])
+    def tB(self):
+        if self.use_3d:
+            return np.array([self.xB_base - self.x_hand, self.y_throw, self.z_throw + self.dy])
+        return np.array([self.xB_base - self.x_hand, self.z_throw + self.dy])
+
     @property
-    def cB(self): return np.array([self.xB_base - self.x_hand, self.z_catch + self.dy])
+    def cB(self):
+        if self.use_3d:
+            return np.array([self.xB_base - self.x_hand, self.y_catch, self.z_catch + self.dy])
+        return np.array([self.xB_base - self.x_hand, self.z_catch + self.dy])
+
