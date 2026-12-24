@@ -39,6 +39,7 @@ class Params:
     wrist_eps: float = 0.3
     wrist_max: float = 0.7
     wrist_smooth: float = 0.02
+    wrist_roll: bool = False   # 3D: второй сустав запястья (крен), наклон чашки поперёк плоскости руки
     ready_along_path: bool = True
     dz_below: float = 0.08
     dx_after: float = 0.0
@@ -62,6 +63,9 @@ class Params:
     use_3d: bool = False
     dh_A: list | None = None
     dh_B: list | None = None
+    posture: float = 0.5            # изгиб лишних суставов (рад) для схем с числом звеньев больше двух
+    plan_dh_A: list | None = None   # длины звеньев, которыми планировщик считает обратную кинематику (по умолчанию истинные)
+    plan_dh_B: list | None = None
 
     # --- адаптация
     adaptive: bool = False

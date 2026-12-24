@@ -19,6 +19,7 @@ parser.add_argument("--view", action="store_true")
 stages = parser.add_mutually_exclusive_group()
 stages.add_argument("--stage2", action="store_true")
 stages.add_argument("--stage3", action="store_true", help="регулируемые дуги и число мячей")
+stages.add_argument("--stage4", action="store_true", help="трёхмерное жонглирование, схемы 3R и адаптация длин звеньев")
 parser.add_argument("--balls", type=int, choices=(1, 2, 3), help="этап 3, число мячей (по умолчанию 2)")
 parser.add_argument("--high_flight", "--high-flight", "--high-period", type=float, help="этап 3, время высокой дуги A→B в секундах")
 parser.add_argument("--no_gif", "--no-gif", action="store_true", help="этап 3, пропустить создание GIF")
@@ -26,7 +27,27 @@ parser.add_argument("--switch_interval", "--switch-interval", type=float, help="
 for key in ("dx", "dy", "radius", "mass", "flight", "cycles", "motion_x", "motion_y", "period", "delay", "noise", "velocity_noise", "seed"):
     parser.add_argument("--"+key, type=int if key in ("cycles", "seed") else float)
 args = parser.parse_args()
-options = {k: v for k, v in vars(args).items() if k not in ("view", "stage2", "stage3", "no_gif") and v is not None}
+options = {k: v for k, v in vars(args).items() if k not in ("view", "stage2", "stage3", "stage4", "no_gif") and v is not None}
+
+# --- этап 4
+if args.stage4:
+    from pathlib import Path
+    import stage4, plot_stage4 as ps
+    if args.view:
+        simulate(stage4.make("diagonal"), interactive=True)
+        sys.exit()
+    OUT = Path("../output/stage4").resolve(); OUT.mkdir(parents=True, exist_ok=True)
+    runs = {n: simulate(stage4.make(n)) for n in stage4.SCENARIOS}
+    ad = stage4.adaptation_experiment()
+    rows = stage4.report(runs, ad, OUT)
+    ps.save_events(runs, OUT)
+    ps.fig_trajectories(runs["diagonal"], OUT); ps.fig_height(runs, OUT); ps.fig_metrics(runs, OUT)
+    ps.fig_errors(runs, OUT); ps.fig_poses(runs["r3"], OUT); ps.fig_identification(ad, OUT)
+    print("DH: макс. ошибка fk / ik:", ps.fig_dh_validation(OUT))
+    if not args.no_gif:
+        ps.animate(runs["diagonal"], OUT, "diagonal"); ps.animate(runs["r3"], OUT, "r3")
+    print("готово:", OUT)
+    sys.exit(0 if all(r[2] >= r[3] for r in rows if r[0] != "nominal") else 1)
 
 # --- этап 3
 if args.stage3:

@@ -23,9 +23,15 @@ def _arm_dh(P, name):
     return dh_from_2r(P.l1, P.l2)
 
 
+def _plan_dh(P, name):
+    """DH-схема, по которой планировщик решает обратную задачу (оценка длин звеньев); по умолчанию истинная."""
+    est = P.plan_dh_A if name == "A" else P.plan_dh_B
+    return est if est else _arm_dh(P, name)
+
+
 def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
     base = (P.xA_base, P.z_sh) if name == "A" else (P.xB_base, P.zB_base)
-    dh = _arm_dh(P, name)
+    dh = _plan_dh(P, name)
     t = np.arange(-P.T_hold if t_from is None else t_from, S["t_end"] + 0.05, dt_tab)
     p, _, a = (S[name] if path is None else path)(t)
     relative = p - P.offset(t)[0] if name == "B" and P.moving else p
@@ -37,42 +43,31 @@ def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
         dy = relative[:, 1]
         dz = relative[:, 2] - bz
 
-        # При y=0 и dx<0 (рука B бросает влево) принудительно yaw=0 и знаковый dx,
-        # чтобы кинематика точно совпадала с 2D.
-        flip = (np.abs(dy) < 1e-9) & (dx < 0)
-        yaw = np.where(flip, 0.0, np.arctan2(dy, dx))
-        r = np.hypot(dx, dy)
-        x_ik = np.where(flip, dx, r)
+        # Знаковая дальность: для dx < 0 (рука B бросает назад) рыскание берётся в (-π/2, π/2),
+        # а радиальная координата отрицательна. Так угол рыскания непрерывен при любом y.
+        sgn = np.where(dx >= 0, 1.0, -1.0)
+        yaw = np.arctan2(sgn * dy, sgn * dx)
+        x_ik = sgn * np.hypot(dx, dy)
 
         if len(dh) <= 2:
             qp = np.unwrap(ik(np.stack([x_ik, dz], axis=-1),
                               dh[0][0], dh[1][0], (0.0, 0.0), P.elbow_up), axis=0)
         else:
-            t_coarse = np.linspace(t[0], t[-1], max(10, int((t[-1] - t[0]) / 0.02) + 1))
-            p_coarse, _, _ = (S[name] if path is None else path)(t_coarse)
-            rel_coarse = p_coarse - P.offset(t_coarse)[0] if name == "B" and P.moving else p_coarse
-            dxc = rel_coarse[:, 0] - bx
-            dyc = rel_coarse[:, 1]
-            dzc = rel_coarse[:, 2] - bz
-            flipc = (np.abs(dyc) < 1e-9) & (dxc < 0)
-            xc_ik = np.where(flipc, dxc, np.hypot(dxc, dyc))
-            dh_pitch = [(a_i, 0.0, 0.0, 0.0) for (a_i, d_i, al_i, th_i) in dh]
-            bp = base_pose_2d((0.0, 0.0))
-            q_coarse = np.zeros((len(t_coarse), len(dh)))
-            q0 = np.zeros(len(dh))
-            for i in range(len(t_coarse)):
-                T_tgt = np.eye(4)
-                T_tgt[0, 3] = xc_ik[i]
-                T_tgt[2, 3] = dzc[i]
-                q_coarse[i] = ik_dh(T_tgt, dh_pitch, bp, q0, max_iter=80, check=False, use_2d=True)
-                q0 = q_coarse[i]
-            q_coarse = np.unwrap(q_coarse, axis=0)
-            qp = np.column_stack([np.interp(t, t_coarse, q_coarse[:, j]) for j in range(len(dh))])
+            # Избыточная схема (N > 2 звеньев) в плоской задаче: лишние суставы удерживаются на заданном изгибе
+            # P.posture, остальная часть эквивалентна 2R со вторым звеном w = a2 + a3·e^{i b} + a4·e^{2i b} + ...
+            lens = [d[0] for d in dh]
+            w_c = lens[1] + sum(lens[k] * np.exp(1j * (k - 1) * P.posture) for k in range(2, len(lens)))
+            L2, delta = abs(w_c), np.angle(w_c)
+            q2 = ik(np.stack([x_ik, dz], axis=-1), lens[0], L2, (0.0, 0.0), P.elbow_up)
+            q2[:, 1] -= delta
+            qp = np.unwrap(np.column_stack([q2, np.full((len(t), len(dh) - 2), P.posture)]), axis=0)
 
         if P.wrist:
             a_r = a[:, 0] * np.cos(yaw) + a[:, 1] * np.sin(yaw)
-            a_r = np.where(flip, a[:, 0], a_r)
-            phi = np.arctan2(a[:, 2] + G + P.wrist_eps * G, a_r)
+            a_t = -a[:, 0] * np.sin(yaw) + a[:, 1] * np.cos(yaw)
+            f_z = a[:, 2] + G + P.wrist_eps * G
+            phi = np.arctan2(f_z, a_r)
+            beta = -np.arctan2(a_t, np.hypot(a_r, f_z))
             phi = np.clip(phi, np.pi / 2 - P.wrist_max, np.pi / 2 + P.wrist_max)
             kn = (S[name] if path is None else path).knots
             mask = np.zeros(len(t), bool)
@@ -85,7 +80,12 @@ def joint_traj(P, S, name, dt_tab=2.5e-4, path=None, t_from=None):
             phi = np.convolve(np.pad(phi, (w, w), mode="edge"), ker, mode="same")[w:-w]
             qW = phi - np.pi / 2 - np.sum(qp, axis=1)
             qW = qW - 2 * np.pi * np.round(qW[0] / (2 * np.pi))
-            q = np.column_stack([yaw, qp, np.unwrap(qW)])
+            cols = [yaw, qp, np.unwrap(qW)]
+            if P.wrist_roll:
+                beta = np.clip(np.where(mask, beta, 0.0), -P.wrist_max, P.wrist_max)
+                beta = np.convolve(np.pad(beta, (w, w), mode="edge"), ker, mode="same")[w:-w]
+                cols.append(beta)
+            q = np.column_stack(cols)
         else:
             q = np.column_stack([yaw, qp])
     else:
@@ -171,20 +171,30 @@ def build_model(P: Params, alpha):
             w_idx = len(dh) + (2 if P.use_3d else 1)
             cup.add_joint(name=f"q{w_idx}{nm}", type=mujoco.mjtJoint.mjJNT_HINGE,
                           axis=AXIS, damping=0.002)
+            if P.use_3d and P.wrist_roll:
+                cup.add_joint(name=f"q{w_idx + 1}{nm}", type=mujoco.mjtJoint.mjJNT_HINGE,
+                              axis=(1.0, 0.0, 0.0), damping=0.002)
         cup.add_site(name=f"hand{nm}", pos=[0, 0, 0], size=[0.006, 0, 0], rgba=[1, 0, 0, 1])
 
         kw = dict(friction=[0.8, 0.002, 0.0001], solref=[0.006, 1], rgba=[0.55, 0.55, 0.55, 1])
         cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0, 0, -0.005],
                      size=[CUP_HALF, 0.04, 0.005], mass=0.08, **kw)
+        if P.use_3d and P.wrist_roll:
+            for sgn in (+1, -1):
+                c = [0, sgn * (0.04 + WALL_LEN * np.cos(WALL_ANG)), WALL_LEN * np.sin(WALL_ANG)]
+                cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=c,
+                             quat=[np.cos(sgn * WALL_ANG / 2), np.sin(sgn * WALL_ANG / 2), 0, 0],
+                             size=[CUP_HALF + 0.08, WALL_LEN, 0.003], mass=0.03, **kw)
         for sgn in (+1, -1):
             c = np.array([sgn * (CUP_HALF + WALL_LEN * np.cos(WALL_ANG)), 0, WALL_LEN * np.sin(WALL_ANG)])
             cup.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, pos=list(c), quat=_quat(sgn * WALL_ANG),
                          size=[WALL_LEN, 0.04, 0.003], mass=0.03, **kw)
 
-        total_joints = (1 if P.use_3d else 0) + len(dh) + (1 if P.wrist else 0)
+        n_wrist = (1 if P.wrist else 0) + (1 if (P.wrist and P.use_3d and P.wrist_roll) else 0)
+        total_joints = (1 if P.use_3d else 0) + len(dh) + n_wrist
         for i in range(total_joints):
             jn = f"q{i+1}{nm}"
-            lim = 25 if (P.wrist and i == total_joints - 1) else 120
+            lim = 25 if (i >= total_joints - n_wrist and n_wrist) else 120
             spec.add_actuator(name=f"m_{jn}", target=jn, trntype=mujoco.mjtTrn.mjTRN_JOINT,
                               gear=[1, 0, 0, 0, 0, 0], ctrlrange=[-lim, lim], ctrllimited=True)
 
